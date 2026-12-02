@@ -197,7 +197,9 @@ class NotchWindow(QWidget):
     own_ram_updated = pyqtSignal(float)
     config_changed = pyqtSignal()
 
+    MODE_HIDDEN = "hidden"
     MODE_COMPACT = "compact"
+    MODE_TOAST = "toast"
     MODE_SLIM = "slim"
     MODE_EXPANDED = "expanded"
 
@@ -249,6 +251,8 @@ class NotchWindow(QWidget):
         self._weather_desc = "Loading..."
         self._rec_elapsed = 0
         self._vol_hud_active = False
+        self._toast_pill_active = False
+        self._toast_progress = 1.0
         self._ai_snap = AIUsageSnapshot()
 
         # Services
@@ -273,6 +277,8 @@ class NotchWindow(QWidget):
         self._connect_signals()
         self._start_services()
         self._switch_tab(self.TAB_WIDGETS)
+        if self.cfg.auto_hide_idle:
+            self._set_mode(self.MODE_HIDDEN)
         self._reposition(animate=False)
 
     # ---------------- Window & Painting ----------------
@@ -308,13 +314,32 @@ class NotchWindow(QWidget):
         self._hover_watchdog.setInterval(80)
         self._hover_watchdog.timeout.connect(self._check_cursor_outside)
 
+        self._edge_sensor = QTimer(self)
+        self._edge_sensor.setInterval(65)
+        self._edge_sensor.timeout.connect(self._check_top_edge_hover)
+
         self._toast_clear_timer = QTimer(self)
         self._toast_clear_timer.setSingleShot(True)
         self._toast_clear_timer.timeout.connect(self._clear_toast_banner)
 
+        self._toast_pill_timer = QTimer(self)
+        self._toast_pill_timer.setSingleShot(True)
+        self._toast_pill_timer.timeout.connect(self._hide_toast_pill)
+
+        self._toast_prog_anim = QVariantAnimation(self)
+        self._toast_prog_anim.setDuration(4500)
+        self._toast_prog_anim.setStartValue(1.0)
+        self._toast_prog_anim.setEndValue(0.0)
+        self._toast_prog_anim.valueChanged.connect(self._on_toast_prog_step)
+
         self._vol_hud_timer = QTimer(self)
         self._vol_hud_timer.setSingleShot(True)
         self._vol_hud_timer.timeout.connect(self._hide_vol_hud)
+
+    def _on_toast_prog_step(self, val) -> None:
+        self._toast_progress = float(val)
+        if self._mode == self.MODE_TOAST:
+            self.update()
 
     def _on_tint_step(self, val) -> None:
         self._bg_tint_strength = float(val)
@@ -340,12 +365,23 @@ class NotchWindow(QWidget):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
 
+        if self._mode == self.MODE_HIDDEN:
+            rect = self.rect().adjusted(1, 0, -1, -1)
+            path = QPainterPath()
+            path.addRoundedRect(float(rect.x()), float(rect.y()), float(rect.width()), float(rect.height()), 3.0, 3.0)
+            p.setBrush(QColor(8, 9, 12, 215))
+            p.setPen(QPen(QColor(255, 255, 255, 34), 1.0))
+            p.drawPath(path)
+            p.end()
+            return
+
         rect = self.rect().adjusted(2, 2, -2, -2)
-        radius = (
-            min(rect.height() / 2.0, 15.0)
-            if self._mode != self.MODE_EXPANDED
-            else 20.0
-        )
+        if self._mode == self.MODE_TOAST:
+            radius = min(rect.height() / 2.0, 24.0)
+        elif self._mode != self.MODE_EXPANDED:
+            radius = min(rect.height() / 2.0, 15.0)
+        else:
+            radius = 20.0
 
         path = QPainterPath()
         path.addRoundedRect(
@@ -401,6 +437,20 @@ class NotchWindow(QWidget):
                 int(rect.right() - radius),
                 rect.top() + 1,
             )
+
+        # Bottom countdown bar on Notification Toast Pill
+        if self._mode == self.MODE_TOAST and self._toast_progress > 0.0:
+            p.save()
+            p.setClipPath(path)
+            bar_w = max(8.0, (rect.width() - 48.0) * self._toast_progress)
+            bx = rect.left() + (rect.width() - bar_w) / 2.0
+            by = rect.bottom() - 3.0
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(255, 255, 255, 45))
+            p.drawRoundedRect(int(rect.left() + 24), int(by), int(rect.width() - 48), 2, 1, 1)
+            p.setBrush(QColor(255, 255, 255, 130))
+            p.drawRoundedRect(int(bx), int(by), int(bar_w), 2, 1, 1)
+            p.restore()
         p.end()
 
     # ---------------- UI Construction ----------------
@@ -481,6 +531,49 @@ class NotchWindow(QWidget):
         s_lay.addWidget(self._slim_media)
         s_lay.addWidget(self._slim_clock)
         self._root.addWidget(self._slim_w)
+
+        # 2b. Notification Toast Pill Widget (Image 2 style)
+        self._toast_pill_w = QWidget()
+        self._toast_pill_w.setVisible(False)
+        self._toast_pill_w.setCursor(Qt.CursorShape.PointingHandCursor)
+        tp_lay = QHBoxLayout(self._toast_pill_w)
+        tp_lay.setContentsMargins(10, 4, 10, 6)
+        tp_lay.setSpacing(10)
+
+        self._tp_badge = QLabel("W")
+        self._tp_badge.setFixedSize(28, 28)
+        self._tp_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._tp_badge.setStyleSheet(
+            "background: #22C55E; color: #FFFFFF; border-radius: 9px; font-size: 13px; font-weight: 800;"
+        )
+        tp_lay.addWidget(self._tp_badge)
+
+        tp_mid = QVBoxLayout()
+        tp_mid.setSpacing(1)
+        tp_mid.setAlignment(Qt.AlignmentFlag.AlignVCenter)
+        self._tp_title = QLabel("Notification")
+        self._tp_title.setStyleSheet("font-size: 12px; font-weight: 700; color: #F8FAFC;")
+        self._tp_body = QLabel("")
+        self._tp_body.setObjectName("muted")
+        self._tp_body.setStyleSheet("font-size: 10px;")
+        tp_mid.addWidget(self._tp_title)
+        tp_mid.addWidget(self._tp_body)
+        tp_lay.addLayout(tp_mid, 1)
+
+        tp_dots = QVBoxLayout()
+        tp_dots.setSpacing(3)
+        tp_dots.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        d_top = QLabel()
+        d_top.setFixedSize(3, 8)
+        d_top.setStyleSheet("background: #F8FAFC; border-radius: 1.5px;")
+        d_bot = QLabel()
+        d_bot.setFixedSize(3, 3)
+        d_bot.setStyleSheet("background: rgba(148,163,184,0.55); border-radius: 1.5px;")
+        tp_dots.addWidget(d_top)
+        tp_dots.addWidget(d_bot)
+        tp_lay.addLayout(tp_dots)
+
+        self._root.addWidget(self._toast_pill_w)
 
         # 3. Expanded Hub Widget (fixed inner size prevents layout reflow stutter during animation)
         self._exp_w = QWidget()
@@ -1418,30 +1511,30 @@ class NotchWindow(QWidget):
         self._spn_ai_goal.valueChanged.connect(self._on_ai_goal_changed)
         form.addWidget(self._spn_ai_goal, 4, 1)
 
+        self._chk_autohide = QCheckBox("Hide notch into slim top lip when idle")
+        self._chk_autohide.setChecked(self.cfg.auto_hide_idle)
+        self._chk_autohide.stateChanged.connect(self._on_toggles_changed)
+        form.addWidget(self._chk_autohide, 5, 0, 1, 2)
+
         self._chk_gaming = QCheckBox("Auto slim strip in fullscreen games")
         self._chk_gaming.setChecked(self.cfg.auto_gaming_strip)
         self._chk_gaming.stateChanged.connect(self._on_toggles_changed)
-        form.addWidget(self._chk_gaming, 5, 0, 1, 2)
+        form.addWidget(self._chk_gaming, 6, 0, 1, 2)
 
         self._chk_viz = QCheckBox("Live WASAPI audio visualizer bars")
         self._chk_viz.setChecked(self.cfg.enable_audio_visualizer)
         self._chk_viz.stateChanged.connect(self._on_toggles_changed)
-        form.addWidget(self._chk_viz, 6, 0, 1, 2)
+        form.addWidget(self._chk_viz, 7, 0, 1, 2)
 
         self._chk_startup = QCheckBox("Launch Pixo when Windows starts")
         self._chk_startup.setChecked(self.cfg.launch_at_startup)
         self._chk_startup.toggled.connect(self._on_startup_toggled)
-        form.addWidget(self._chk_startup, 7, 0, 1, 2)
-
-        self._lbl_own_ram = QLabel("Pixo Memory: -- MB (Task Manager: pythonw.exe)")
-        self._lbl_own_ram.setObjectName("muted")
-        self._lbl_own_ram.setStyleSheet("font-size: 10px;")
-        form.addWidget(self._lbl_own_ram, 8, 0, 1, 2)
+        form.addWidget(self._chk_startup, 8, 0, 1, 2)
 
         self._lbl_own_ram = QLabel("Pixo RAM: -- MB (Task Manager: pythonw.exe)")
         self._lbl_own_ram.setObjectName("muted")
         self._lbl_own_ram.setStyleSheet("font-size: 10px; padding-top: 2px;")
-        form.addWidget(self._lbl_own_ram, 8, 0, 1, 2)
+        form.addWidget(self._lbl_own_ram, 9, 0, 1, 2)
 
         scroll.setWidget(inner)
         outer = QVBoxLayout(w)
@@ -1501,7 +1594,7 @@ class NotchWindow(QWidget):
 
         self._notif_timer = QTimer(self)
         self._notif_timer.timeout.connect(self._notifs.poll_windows_notifications)
-        self._notif_timer.start(4000)
+        self._notif_timer.start(1500)
 
         self._ai_timer = QTimer(self)
         self._ai_timer.timeout.connect(self._ai_svc.refresh_async)
@@ -1513,8 +1606,13 @@ class NotchWindow(QWidget):
         )
         self._weather_timer.start(20 * 60 * 1000)
 
+        QTimer.singleShot(8000, self._retry_weather_if_needed)
         QTimer.singleShot(250, self._refresh_hw_controls)
         self._on_second_tick()
+
+    def _retry_weather_if_needed(self) -> None:
+        if self._weather_temp == "--°":
+            self._online.fetch_weather(self.cfg.weather_city)
 
     def _refresh_hw_controls(self) -> None:
         br = get_brightness_pct()
@@ -1538,12 +1636,40 @@ class NotchWindow(QWidget):
 
     # ---------------- Modes, Hover & Geometry ----------------
 
+    def _is_truly_idle(self) -> bool:
+        return (
+            self.cfg.auto_hide_idle
+            and not (self._media.active and bool(self._media.title))
+            and not self._timer_running
+            and not self._capture.is_recording
+            and not self._vol_hud_active
+            and not self._toast_pill_active
+            and not self._drag_hover
+            and not self._manual_slim
+        )
+
+    def _rest_mode(self) -> str:
+        if self._manual_slim or (self.cfg.auto_gaming_strip and self._stats.fullscreen_active):
+            return self.MODE_SLIM
+        if self._toast_pill_active:
+            return self.MODE_TOAST
+        if self._is_truly_idle():
+            return self.MODE_HIDDEN
+        return self.MODE_COMPACT
+
     def _target_rect(self, mode: str) -> QRect:
         screens = QGuiApplication.screens()
         idx = self.cfg.monitor_index if 0 <= self.cfg.monitor_index < len(screens) else 0
         geo = screens[idx].geometry()
 
-        if mode == self.MODE_EXPANDED:
+        if mode == self.MODE_HIDDEN:
+            w, h = 104, 6
+            x = geo.x() + (geo.width() - w) // 2
+            y = geo.y() + 1
+            return QRect(x, y, w, h)
+        elif mode == self.MODE_TOAST:
+            w, h = 310, 54
+        elif mode == self.MODE_EXPANDED:
             w, h = self.cfg.expanded_width, self.cfg.expanded_height
         elif mode == self.MODE_SLIM:
             w, h = 340, 26
@@ -1586,7 +1712,15 @@ class NotchWindow(QWidget):
         is_exp = mode == self.MODE_EXPANDED
         self._compact_w.setVisible(mode == self.MODE_COMPACT)
         self._slim_w.setVisible(mode == self.MODE_SLIM)
+        self._toast_pill_w.setVisible(mode == self.MODE_TOAST)
         self._exp_w.setVisible(is_exp)
+
+        if mode == self.MODE_HIDDEN:
+            self._root.setContentsMargins(0, 0, 0, 0)
+            self._edge_sensor.start()
+        else:
+            self._root.setContentsMargins(8, 3, 8, 5)
+            self._edge_sensor.stop()
 
         self._fade_anim.stop()
         if is_exp:
@@ -1610,17 +1744,38 @@ class NotchWindow(QWidget):
         self._reposition(animate=True)
         self.update()
 
+    def _check_top_edge_hover(self) -> None:
+        if self._mode != self.MODE_HIDDEN:
+            self._edge_sensor.stop()
+            return
+        screens = QGuiApplication.screens()
+        idx = self.cfg.monitor_index if 0 <= self.cfg.monitor_index < len(screens) else 0
+        geo = screens[idx].geometry()
+        cx = geo.x() + geo.width() // 2
+        pos = QCursor.pos()
+        if geo.top() <= pos.y() <= geo.top() + 8 and abs(pos.x() - cx) <= 84:
+            self._hover_active = True
+            self._set_mode(self.MODE_EXPANDED)
+
     def enterEvent(self, event) -> None:
         self._hover_active = True
         self._collapse_timer.stop()
-        if self._mode == self.MODE_COMPACT:
+        if self._mode == self.MODE_HIDDEN:
+            self._set_mode(self.MODE_EXPANDED)
+        elif self._mode == self.MODE_COMPACT:
             self._expand_delay_timer.start(55)
+        elif self._mode == self.MODE_TOAST:
+            self._toast_pill_timer.stop()
+            self._toast_prog_anim.pause()
         super().enterEvent(event)
 
     def leaveEvent(self, event) -> None:
         self._hover_active = False
         self._expand_delay_timer.stop()
-        if self._mode == self.MODE_EXPANDED and not self._pinned:
+        if self._mode == self.MODE_TOAST:
+            self._toast_prog_anim.resume()
+            self._toast_pill_timer.start(1600)
+        elif self._mode == self.MODE_EXPANDED and not self._pinned:
             if QApplication.activePopupWidget() is None:
                 self._collapse_timer.start(self.cfg.auto_collapse_ms)
         super().leaveEvent(event)
@@ -1642,12 +1797,18 @@ class NotchWindow(QWidget):
 
     def mousePressEvent(self, event) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
-            if self._mode != self.MODE_EXPANDED:
+            if self._mode == self.MODE_TOAST:
+                self._toast_pill_active = False
+                self._toast_pill_timer.stop()
+                self._toast_prog_anim.stop()
+                self._switch_tab(self.TAB_NOTIF)
+                self._set_mode(self.MODE_EXPANDED)
+            elif self._mode != self.MODE_EXPANDED:
                 self._set_mode(self.MODE_EXPANDED)
         super().mousePressEvent(event)
 
     def _on_hover_expand(self) -> None:
-        if self._hover_active and self._mode == self.MODE_COMPACT:
+        if self._hover_active and self._mode in (self.MODE_COMPACT, self.MODE_HIDDEN):
             self._set_mode(self.MODE_EXPANDED)
 
     def _maybe_collapse(self) -> None:
@@ -1656,12 +1817,7 @@ class NotchWindow(QWidget):
         if QApplication.activePopupWidget() is not None:
             self._collapse_timer.start(400)
             return
-        desired = (
-            self.MODE_SLIM
-            if (self._manual_slim or (self.cfg.auto_gaming_strip and self._stats.fullscreen_active))
-            else self.MODE_COMPACT
-        )
-        self._set_mode(desired)
+        self._set_mode(self._rest_mode())
 
     def toggle_expand(self) -> None:
         if self._mode == self.MODE_EXPANDED:
@@ -1717,6 +1873,8 @@ class NotchWindow(QWidget):
         if event.mimeData().hasUrls():
             event.acceptProposedAction()
             self._drag_hover = True
+            if self._mode == self.MODE_HIDDEN:
+                self._set_mode(self.MODE_COMPACT)
             self._pill_title.setText("Drop to Shelf")
             self._reposition(animate=True)
             self.update()
@@ -1726,7 +1884,10 @@ class NotchWindow(QWidget):
     def dragLeaveEvent(self, event) -> None:
         self._drag_hover = False
         self._refresh_pill()
-        self._reposition(animate=True)
+        if self._mode == self.MODE_COMPACT and self._is_truly_idle():
+            self._set_mode(self.MODE_HIDDEN)
+        else:
+            self._reposition(animate=True)
         self.update()
 
     def dropEvent(self, event: QDropEvent) -> None:
@@ -1810,8 +1971,13 @@ class NotchWindow(QWidget):
             self._update_tint_target()
 
         now_active = info.active and bool(info.title)
-        if now_active != was_active and self._mode == self.MODE_COMPACT:
-            self._reposition(animate=True)
+        if now_active != was_active and self._mode in (self.MODE_COMPACT, self.MODE_HIDDEN):
+            if now_active and self._mode == self.MODE_HIDDEN:
+                self._set_mode(self.MODE_COMPACT)
+            elif not now_active and self._is_truly_idle():
+                self._set_mode(self.MODE_HIDDEN)
+            else:
+                self._reposition(animate=True)
         self._refresh_pill()
 
     def _on_audio_levels(self, levels: list) -> None:
@@ -1889,12 +2055,12 @@ class NotchWindow(QWidget):
         self._slim_net.setText(f"↓ {self._stats.net_down_kbps:.0f} KB/s")
         self._slim_media.setText(self._media.title[:18] if self._media.active else "")
 
-        if self._mode != self.MODE_EXPANDED and not self._manual_slim:
+        if self._mode not in (self.MODE_EXPANDED, self.MODE_TOAST) and not self._manual_slim:
             want_slim = self.cfg.auto_gaming_strip and self._stats.fullscreen_active
             if want_slim and self._mode != self.MODE_SLIM:
                 self._set_mode(self.MODE_SLIM)
             elif not want_slim and self._mode == self.MODE_SLIM:
-                self._set_mode(self.MODE_COMPACT)
+                self._set_mode(self._rest_mode())
 
     def _refresh_pill(self, now_str: Optional[str] = None) -> None:
         if self._drag_hover:
@@ -1971,9 +2137,36 @@ class NotchWindow(QWidget):
         self._tile_dnd.style().polish(self._tile_dnd)
 
     def _on_toast_pushed(self, item: NotchNotification) -> None:
-        self._toast_lbl.setText(f"{item.app} · {item.title}")
-        self._toast_banner.setVisible(True)
-        self._toast_clear_timer.start(3500)
+        if self._mode == self.MODE_EXPANDED:
+            self._toast_lbl.setText(f"{item.app} · {item.title}")
+            self._toast_banner.setVisible(True)
+            self._toast_clear_timer.start(3500)
+            return
+
+        brand = app_brand_color(item.app)
+        self._tp_badge.setText(item.app[:1].upper() if item.app else "N")
+        self._tp_badge.setStyleSheet(
+            f"background: {brand}; color: #FFFFFF; border-radius: 9px; font-size: 13px; font-weight: 800;"
+        )
+        self._tp_title.setText(item.title or item.app)
+        body_txt = item.body if item.body else item.app
+        if len(body_txt) > 46:
+            body_txt = body_txt[:44] + "…"
+        self._tp_body.setText(body_txt)
+
+        self._toast_pill_active = True
+        self._toast_progress = 1.0
+        self._toast_prog_anim.stop()
+        self._toast_prog_anim.start()
+        self._toast_pill_timer.start(4500)
+        self._set_mode(self.MODE_TOAST)
+
+    def _hide_toast_pill(self) -> None:
+        if self._toast_pill_active:
+            self._toast_pill_active = False
+            self._toast_prog_anim.stop()
+            if self._mode == self.MODE_TOAST:
+                self._set_mode(self._rest_mode())
 
     def _clear_toast_banner(self) -> None:
         self._toast_banner.setVisible(False)
@@ -2327,11 +2520,13 @@ class NotchWindow(QWidget):
         self._vol_master_pct.setText("Muted" if muted else f"{vol_pct}%")
         self._btn_vol_mute.setText("Unmute" if muted else "Mute")
 
-        if self._mode == self.MODE_COMPACT:
+        if self._mode in (self.MODE_COMPACT, self.MODE_HIDDEN):
             was_hud = self._vol_hud_active
             self._vol_hud_active = True
             self._vol_hud_timer.start(1600)
-            if not was_hud:
+            if self._mode == self.MODE_HIDDEN:
+                self._set_mode(self.MODE_COMPACT)
+            elif not was_hud:
                 self._reposition(animate=True)
             self._refresh_pill()
 
@@ -2340,7 +2535,10 @@ class NotchWindow(QWidget):
             self._vol_hud_active = False
             self._refresh_pill()
             if self._mode == self.MODE_COMPACT:
-                self._reposition(animate=True)
+                if self._is_truly_idle():
+                    self._set_mode(self.MODE_HIDDEN)
+                else:
+                    self._reposition(animate=True)
 
     def _on_media_vol_changed(self, pct: int) -> None:
         self._stats.volume_pct = pct
@@ -2681,6 +2879,7 @@ class NotchWindow(QWidget):
         self._on_ai_usage_updated(self._ai_snap)
 
     def _on_toggles_changed(self) -> None:
+        self.cfg.auto_hide_idle = self._chk_autohide.isChecked()
         self.cfg.auto_gaming_strip = self._chk_gaming.isChecked()
         self.cfg.enable_audio_visualizer = self._chk_viz.isChecked()
         self._audio_viz.set_enabled(self.cfg.enable_audio_visualizer)

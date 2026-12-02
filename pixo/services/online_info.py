@@ -1,4 +1,4 @@
-"""Optional background fetchers for Weather (Open-Meteo) and Lyrics (LRCLib)."""
+"""Optional background fetchers for Weather (Open-Meteo + IP geolocation) and Lyrics (LRCLib)."""
 
 from __future__ import annotations
 
@@ -32,9 +32,11 @@ _WMO_ICONS = {
     95: "Thunderstorm",
 }
 
+_HEADERS = {"User-Agent": "PixoDesktop/1.0"}
+
 
 class OnlineInfoService(QObject):
-    weather_updated = pyqtSignal(str, str)  # temp_str, summary
+    weather_updated = pyqtSignal(str, str)  # temp_str ("21°"), summary ("Clear · H 29° L 19°")
     lyrics_updated = pyqtSignal(str, list)  # track_key, List[Tuple[int_sec, str]]
 
     def __init__(self, parent=None) -> None:
@@ -44,6 +46,29 @@ class OnlineInfoService(QObject):
     def fetch_weather(self, city: str = "") -> None:
         threading.Thread(target=self._weather_worker, args=(city,), daemon=True).start()
 
+    @staticmethod
+    def _geolocate_ip() -> Tuple[Optional[float], Optional[float], str]:
+        # 1) ip-api.com (no key, reliable)
+        try:
+            r = requests.get(
+                "http://ip-api.com/json/?fields=status,city,lat,lon",
+                headers=_HEADERS,
+                timeout=5,
+            ).json()
+            if r.get("status") == "success" and r.get("lat") is not None:
+                return float(r["lat"]), float(r["lon"]), str(r.get("city") or "Local")
+        except Exception:
+            pass
+
+        # 2) ipwho.is fallback
+        try:
+            r = requests.get("https://ipwho.is/", headers=_HEADERS, timeout=5).json()
+            if r.get("success", True) and r.get("latitude") is not None:
+                return float(r["latitude"]), float(r["longitude"]), str(r.get("city") or "Local")
+        except Exception:
+            pass
+        return None, None, "Local"
+
     def _weather_worker(self, city: str) -> None:
         try:
             lat = lon = None
@@ -52,31 +77,51 @@ class OnlineInfoService(QObject):
                 geo = requests.get(
                     "https://geocoding-api.open-meteo.com/v1/search",
                     params={"name": place, "count": 1, "language": "en"},
+                    headers=_HEADERS,
                     timeout=5,
                 ).json()
                 results = geo.get("results") or []
                 if results:
-                    lat = results[0]["latitude"]
-                    lon = results[0]["longitude"]
-                    place = results[0].get("name", place)
+                    lat = float(results[0]["latitude"])
+                    lon = float(results[0]["longitude"])
+                    place = str(results[0].get("name", place))
+
             if lat is None or lon is None:
-                ipinfo = requests.get("https://ipapi.co/json/", timeout=5).json()
-                lat = ipinfo.get("latitude")
-                lon = ipinfo.get("longitude")
-                place = ipinfo.get("city") or "Local"
+                lat, lon, detected = self._geolocate_ip()
+                if not place:
+                    place = detected
+
             if lat is None or lon is None:
                 return
+
             w = requests.get(
                 "https://api.open-meteo.com/v1/forecast",
-                params={"latitude": lat, "longitude": lon, "current_weather": "true"},
+                params={
+                    "latitude": lat,
+                    "longitude": lon,
+                    "current": "temperature_2m,weather_code",
+                    "daily": "temperature_2m_max,temperature_2m_min",
+                    "timezone": "auto",
+                    "forecast_days": 1,
+                },
+                headers=_HEADERS,
                 timeout=5,
             ).json()
-            cw = w.get("current_weather") or {}
-            temp = cw.get("temperature")
-            code = int(cw.get("weathercode", 0))
+
+            cur = w.get("current") or {}
+            temp = cur.get("temperature_2m")
+            code = int(cur.get("weather_code", 0) or 0)
+            daily = w.get("daily") or {}
+            hi_list = daily.get("temperature_2m_max") or []
+            lo_list = daily.get("temperature_2m_min") or []
+
             if temp is not None:
                 cond = _WMO_ICONS.get(code, "Mild")
-                self.weather_updated.emit(f"{round(float(temp))}°C", f"{place} · {cond}")
+                hl = ""
+                if hi_list and lo_list and hi_list[0] is not None and lo_list[0] is not None:
+                    hl = f"  H {round(float(hi_list[0]))}° L {round(float(lo_list[0]))}°"
+                summary = f"{place} · {cond}{hl}"
+                self.weather_updated.emit(f"{round(float(temp))}°", summary)
         except Exception:
             pass
 
@@ -98,11 +143,12 @@ class OnlineInfoService(QObject):
             params = {"track_name": title}
             if artist:
                 params["artist_name"] = artist
-            resp = requests.get("https://lrclib.net/api/get", params=params, timeout=5)
+            resp = requests.get("https://lrclib.net/api/get", params=params, headers=_HEADERS, timeout=5)
             if resp.status_code != 200:
                 search = requests.get(
                     "https://lrclib.net/api/search",
                     params={"q": f"{artist} {title}".strip()},
+                    headers=_HEADERS,
                     timeout=5,
                 )
                 if search.status_code != 200:
