@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import ctypes
 import os
 import re
 import shutil
 import sqlite3
+import subprocess
 import tempfile
 import threading
 import time
@@ -57,6 +59,186 @@ _APP_BRAND_COLORS: Dict[str, str] = {
 }
 
 
+_APP_LAUNCH_PROTOCOLS: Dict[str, str] = {
+    "whatsapp": "whatsapp:",
+    "discord": "discord:",
+    "telegram": "tg:",
+    "spotify": "spotify:",
+    "microsoft teams": "msteams:",
+    "teams": "msteams:",
+    "slack": "slack:",
+    "google chrome": "chrome",
+    "chrome": "chrome",
+    "microsoft edge": "msedge",
+    "edge": "msedge",
+    "firefox": "firefox",
+    "outlook": "outlook:",
+    "file explorer": "explorer",
+    "explorer": "explorer",
+    "windows security": "windowsdefender:",
+    "snipping tool": "ms-screenclip:",
+}
+
+
+def _focus_app_window(tokens: List[str]) -> bool:
+    """Find a top-level window matching any token and bring it to foreground."""
+    if os.name != "nt" or not tokens:
+        return False
+    user32 = ctypes.windll.user32
+    kernel32 = ctypes.windll.kernel32
+    own_pid = os.getpid()
+    matches: List[int] = []
+
+    WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+
+    def _exe_stem_for_pid(pid: int) -> str:
+        h = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        if not h:
+            return ""
+        try:
+            buf = ctypes.create_unicode_buffer(512)
+            sz = ctypes.c_uint(512)
+            if kernel32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(sz)):
+                return Path(buf.value).stem.lower()
+        finally:
+            kernel32.CloseHandle(h)
+        return ""
+
+    @WNDENUMPROC
+    def _cb(hwnd, _lparam):
+        if not user32.IsWindowVisible(hwnd):
+            return True
+        length = user32.GetWindowTextLengthW(hwnd)
+        if length <= 0:
+            return True
+        tbuf = ctypes.create_unicode_buffer(length + 1)
+        user32.GetWindowTextW(hwnd, tbuf, length + 1)
+        title = tbuf.value.strip()
+        if not title or title == "Pixo":
+            return True
+        pid = ctypes.c_uint(0)
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if pid.value == own_pid or pid.value == 0:
+            return True
+        title_l = title.lower()
+        exe_l = _exe_stem_for_pid(pid.value)
+        if exe_l in ("applicationframehost", "explorer"):
+            hay = title_l
+        else:
+            hay = f"{exe_l} {title_l}"
+        if any(tok in hay for tok in tokens):
+            matches.append(hwnd)
+            return False
+        return True
+
+    user32.EnumWindows(_cb, 0)
+    if not matches:
+        return False
+
+    hwnd = matches[0]
+    try:
+        if user32.IsIconic(hwnd):
+            user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+        else:
+            user32.ShowWindow(hwnd, 5)  # SW_SHOW
+        fg = user32.GetForegroundWindow()
+        cur_tid = kernel32.GetCurrentThreadId()
+        fg_tid = user32.GetWindowThreadProcessId(fg, None) if fg else 0
+        attached = False
+        if fg_tid and fg_tid != cur_tid:
+            attached = bool(user32.AttachThreadInput(cur_tid, fg_tid, True))
+        try:
+            user32.BringWindowToTop(hwnd)
+            user32.SetForegroundWindow(hwnd)
+        finally:
+            if attached:
+                user32.AttachThreadInput(cur_tid, fg_tid, False)
+        return True
+    except Exception:
+        return False
+
+
+def open_notification_app(app_name: str, handler_id: str = "") -> bool:
+    """Activate or launch the Windows application associated with a notification."""
+    if os.name != "nt":
+        return False
+    hid = (handler_id or "").strip()
+    app_l = (app_name or "").strip().lower()
+
+    tokens: List[str] = []
+    if app_l and len(app_l) >= 3 and app_l not in ("windows", "system"):
+        tokens.append(app_l)
+        for part in re.split(r"[\s._\-]+", app_l):
+            if len(part) >= 4 and part not in ("microsoft", "windows", "desktop", "apps", "app"):
+                if part not in tokens:
+                    tokens.append(part)
+
+    # 1) Bring an already-running visible window for this app to the foreground
+    if _focus_app_window(tokens):
+        return True
+
+    # 2) Direct UWP / Start Menu AUMID via shell:AppsFolder
+    if hid and ("!" in hid or "." in hid) and not hid.lower().endswith(".exe"):
+        try:
+            os.startfile(f"shell:AppsFolder\\{hid}")
+            return True
+        except OSError:
+            pass
+
+    # 3) Direct executable path in handler_id
+    if hid and (":" in hid or "\\" in hid) and os.path.exists(hid):
+        try:
+            os.startfile(hid)
+            return True
+        except OSError:
+            pass
+
+    # 4) Discord Squirrel updater or known URI protocol / app executable
+    if "discord" in app_l or "discord" in hid.lower():
+        disc_upd = Path(os.environ.get("LOCALAPPDATA", "")) / "Discord" / "Update.exe"
+        if disc_upd.exists():
+            try:
+                subprocess.Popen(
+                    [str(disc_upd), "--processStart", "Discord.exe"],
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
+                )
+                return True
+            except OSError:
+                pass
+
+    proto = _APP_LAUNCH_PROTOCOLS.get(app_l)
+    if proto:
+        try:
+            os.startfile(proto)
+            return True
+        except OSError:
+            pass
+
+    # 5) Query Start Menu AppsFolder by display name as last resort
+    if app_l and app_l not in ("windows", "system"):
+        try:
+            safe = app_l.replace("'", "''")
+            ps = (
+                f"$m = Get-StartApps | Where-Object {{ $_.Name -like '*{safe}*' }} | Select-Object -First 1 -ExpandProperty AppID; "
+                "if ($m) { $m }"
+            )
+            res = subprocess.run(
+                ["powershell", "-NoProfile", "-Command", ps],
+                capture_output=True,
+                text=True,
+                timeout=3,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
+            )
+            appid = (res.stdout or "").strip()
+            if appid:
+                os.startfile(f"shell:AppsFolder\\{appid}")
+                return True
+        except Exception:
+            pass
+    return False
+
+
 def format_relative_time(epoch_ts: float) -> str:
     diff = max(0, int(time.time() - epoch_ts))
     if diff < 60:
@@ -81,6 +263,7 @@ class NotchNotification:
     arrival_epoch: float
     source: str = "system"  # "windows" or "system"
     unread: bool = True
+    handler_id: str = ""
 
     @property
     def rel_time(self) -> str:
@@ -237,6 +420,7 @@ class NotificationsService(QObject):
                 arrival_epoch=epoch_ts,
                 source="windows",
                 unread=self._initial_sync_done,
+                handler_id=str(handler or ""),
             )
             new_items.append(item)
 

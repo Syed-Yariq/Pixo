@@ -69,6 +69,7 @@ from pixo.services.notifications_service import (
     NotchNotification,
     NotificationsService,
     app_brand_color,
+    open_notification_app,
 )
 from pixo.services.online_info import OnlineInfoService
 from pixo.services.system_stats import (
@@ -195,6 +196,22 @@ class _NavIconButton(QWidget):
         p.end()
 
 
+class _ClickableCard(QFrame):
+    clicked = pyqtSignal()
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self.setObjectName("card")
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def mouseReleaseEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton and self.rect().contains(
+            event.position().toPoint()
+        ):
+            self.clicked.emit()
+        super().mouseReleaseEvent(event)
+
+
 class NotchWindow(QWidget):
     mic_toggled = pyqtSignal(bool)
     own_ram_updated = pyqtSignal(float)
@@ -257,6 +274,7 @@ class NotchWindow(QWidget):
         self._vol_hud_active = False
         self._toast_pill_active = False
         self._toast_progress = 1.0
+        self._active_toast_item: Optional[NotchNotification] = None
         self._ai_snap = AIUsageSnapshot()
 
         # 120-FPS morph animation state
@@ -679,7 +697,8 @@ class NotchWindow(QWidget):
         e_lay.addLayout(nav)
 
         # Compact Toast Banner
-        self._toast_banner = QFrame()
+        self._toast_banner = _ClickableCard()
+        self._toast_banner.clicked.connect(self._on_toast_banner_clicked)
         self._toast_banner.setVisible(False)
         self._toast_banner.setStyleSheet(
             "background: rgba(255,255,255,0.08); border: 1px solid rgba(255,255,255,0.12); border-radius: 9px;"
@@ -1682,7 +1701,6 @@ class NotchWindow(QWidget):
     def _is_truly_idle(self) -> bool:
         return (
             self.cfg.auto_hide_idle
-            and not (self._media.active and bool(self._media.title))
             and not self._timer_running
             and not self._capture.is_recording
             and not self._vol_hud_active
@@ -1970,11 +1988,16 @@ class NotchWindow(QWidget):
     def mousePressEvent(self, event) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
             if self._mode == self.MODE_TOAST:
+                item = self._active_toast_item
+                self._active_toast_item = None
                 self._toast_pill_active = False
                 self._toast_pill_timer.stop()
                 self._toast_prog_anim.stop()
-                self._switch_tab(self.TAB_NOTIF)
-                self._set_mode(self.MODE_EXPANDED)
+                if item is not None:
+                    self._open_notification_target(item)
+                else:
+                    self._switch_tab(self.TAB_NOTIF)
+                    self._set_mode(self.MODE_EXPANDED)
             elif self._mode != self.MODE_EXPANDED:
                 self._set_mode(self.MODE_EXPANDED)
         super().mousePressEvent(event)
@@ -2144,10 +2167,11 @@ class NotchWindow(QWidget):
 
         now_active = info.active and bool(info.title)
         if now_active != was_active and self._mode in (self.MODE_COMPACT, self.MODE_HIDDEN):
-            if now_active and self._mode == self.MODE_HIDDEN:
+            if self._is_truly_idle():
+                if self._mode != self.MODE_HIDDEN:
+                    self._set_mode(self.MODE_HIDDEN)
+            elif now_active and self._mode == self.MODE_HIDDEN:
                 self._set_mode(self.MODE_COMPACT)
-            elif not now_active and self._is_truly_idle():
-                self._set_mode(self.MODE_HIDDEN)
             else:
                 self._reposition(animate=True)
         self._refresh_pill()
@@ -2184,8 +2208,6 @@ class NotchWindow(QWidget):
 
         curr_apps = set(self._stats.mic_active_apps)
         if curr_apps != self._prev_mic_apps:
-            for app_name in curr_apps - self._prev_mic_apps:
-                self._notifs.push("Microphone", f"Using mic: {app_name}", "Active audio capture")
             self._prev_mic_apps = curr_apps
             n_apps = len(curr_apps)
             self._tile_mic_apps.setText(f"Mic Apps\n{n_apps} active" if n_apps else "Mic Apps\nNone")
@@ -2309,6 +2331,7 @@ class NotchWindow(QWidget):
         self._tile_dnd.style().polish(self._tile_dnd)
 
     def _on_toast_pushed(self, item: NotchNotification) -> None:
+        self._active_toast_item = item
         if self._mode == self.MODE_EXPANDED:
             self._toast_lbl.setText(f"{item.app} · {item.title}")
             self._toast_banner.setVisible(True)
@@ -2326,6 +2349,7 @@ class NotchWindow(QWidget):
             body_txt = body_txt[:44] + "…"
         self._tp_body.setText(body_txt)
 
+        self._active_toast_item = item
         self._toast_pill_active = True
         self._toast_progress = 1.0
         self._toast_prog_anim.stop()
@@ -2335,10 +2359,50 @@ class NotchWindow(QWidget):
 
     def _hide_toast_pill(self) -> None:
         if self._toast_pill_active:
+            self._active_toast_item = None
             self._toast_pill_active = False
             self._toast_prog_anim.stop()
             if self._mode == self.MODE_TOAST:
                 self._set_mode(self._rest_mode())
+
+    def _on_toast_banner_clicked(self) -> None:
+        item = self._active_toast_item
+        self._toast_banner.setVisible(False)
+        if item is not None:
+            self._open_notification_target(item)
+
+    def _open_notification_target(self, item: NotchNotification) -> None:
+        if item.unread:
+            item.unread = False
+            self._notifs.notifications_changed.emit()
+
+        if item.source == "system":
+            app_l = (item.app or "").lower()
+            if "capture" in app_l or "recorder" in app_l:
+                self._switch_tab(self.TAB_CAPTURE)
+            elif "phone" in app_l or "shelf" in app_l:
+                self._switch_tab(self.TAB_SHELF)
+            else:
+                self._switch_tab(self.TAB_WIDGETS)
+            self._set_mode(self.MODE_EXPANDED)
+            return
+
+        app_name = item.app
+        handler_id = item.handler_id
+        threading.Thread(
+            target=open_notification_app,
+            args=(app_name, handler_id),
+            daemon=True,
+        ).start()
+        if self._pinned:
+            self._pinned = False
+            self._btn_pin.setText("Pin")
+            self._btn_pin.setObjectName("")
+            self._btn_pin.style().unpolish(self._btn_pin)
+            self._btn_pin.style().polish(self._btn_pin)
+        rest = self._rest_mode()
+        if self._mode != rest:
+            self._set_mode(rest)
 
     def _clear_toast_banner(self) -> None:
         self._toast_banner.setVisible(False)
@@ -2361,8 +2425,8 @@ class NotchWindow(QWidget):
             return
 
         for n in self._notifs.items:
-            card = QFrame()
-            card.setObjectName("card")
+            card = _ClickableCard()
+            card.clicked.connect(lambda item=n: self._open_notification_target(item))
             cl = QHBoxLayout(card)
             cl.setContentsMargins(8, 6, 8, 6)
             cl.setSpacing(8)
