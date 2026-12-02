@@ -6,6 +6,7 @@ import base64
 import json
 import queue
 import subprocess
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
@@ -14,7 +15,9 @@ from PyQt6.QtCore import QThread, pyqtSignal
 from PyQt6.QtGui import QImage, QPixmap
 
 
-HELPER_PATH = Path(__file__).with_name("media_helper.ps1")
+_BASE_DIR = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent.parent.parent))
+_BUNDLED_HELPER = _BASE_DIR / "pixo" / "services" / "media_helper.ps1"
+HELPER_PATH = _BUNDLED_HELPER if _BUNDLED_HELPER.exists() else Path(__file__).with_name("media_helper.ps1")
 
 
 @dataclass

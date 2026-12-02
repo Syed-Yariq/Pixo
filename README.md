@@ -18,6 +18,7 @@ Double-click `Start-Pixo.bat` or run:
 ```cmd
 pythonw run.py
 ```
+*(In Windows Task Manager, Pixo runs as `pythonw.exe`, and also shows its live MB usage in the tray tooltip and Settings. Run `Build-Pixo-Exe.bat` to package a standalone `dist\Pixo.exe`.)*
 
 ## Global Hotkeys
 - `Ctrl + Alt + N` — Expand / Collapse Pixo

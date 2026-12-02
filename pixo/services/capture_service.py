@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import os
 import subprocess
 import threading
@@ -12,8 +13,9 @@ from typing import Optional
 import av
 import mss
 import numpy as np
+import win32clipboard
 from PIL import Image
-from PyQt6.QtCore import QObject, QTimer, pyqtSignal
+from PyQt6.QtCore import QObject, pyqtSignal
 from PyQt6.QtGui import QCursor, QImage
 from PyQt6.QtWidgets import QApplication
 
@@ -33,6 +35,8 @@ def _capture_dir(kind: str = "Screenshots") -> Path:
 
 class CaptureService(QObject):
     screenshot_saved = pyqtSignal(str)  # path
+    screenshot_image = pyqtSignal(QImage, str)  # image, path
+    screenshot_image = pyqtSignal(QImage, str)  # image, label
     recording_started = pyqtSignal()
     recording_tick = pyqtSignal(int)  # elapsed seconds
     recording_saved = pyqtSignal(str)  # path
@@ -71,19 +75,51 @@ class CaptureService(QObject):
             out_path = out_dir / fname
             img.save(str(out_path), "PNG")
 
-            qimg = QImage(
-                img.tobytes("raw", "RGB"),
-                img.width,
-                img.height,
-                img.width * 3,
-                QImage.Format.Format_RGB888,
-            ).copy()
-            cb = QApplication.clipboard()
-            if cb is not None:
-                cb.setImage(qimg)
+            qimg = self._copy_pil_to_clipboard(img)
+            self.screenshot_image.emit(qimg, fname)
             self.screenshot_saved.emit(str(out_path))
         except Exception as exc:
             self.error_occurred.emit(f"Screenshot failed: {exc}")
+
+    @staticmethod
+    def _copy_pil_to_clipboard(img: Image.Image) -> QImage:
+        qimg = QImage(
+            img.tobytes("raw", "RGB"),
+            img.width,
+            img.height,
+            img.width * 3,
+            QImage.Format.Format_RGB888,
+        ).copy()
+
+        # 1) Native Windows CF_DIB via win32clipboard (persists even when tool window hides/shows)
+        wrote_win32 = False
+        try:
+            bmp_buf = io.BytesIO()
+            img.convert("RGB").save(bmp_buf, "BMP")
+            dib_data = bmp_buf.getvalue()[14:]  # strip 14-byte BMP file header
+            for _ in range(4):
+                try:
+                    win32clipboard.OpenClipboard()
+                    win32clipboard.EmptyClipboard()
+                    win32clipboard.SetClipboardData(win32clipboard.CF_DIB, dib_data)
+                    win32clipboard.CloseClipboard()
+                    wrote_win32 = True
+                    break
+                except Exception:
+                    try:
+                        win32clipboard.CloseClipboard()
+                    except Exception:
+                        pass
+                    time.sleep(0.03)
+        except Exception:
+            pass
+
+        # 2) Qt fallback if win32clipboard wasn't available
+        if not wrote_win32:
+            cb = QApplication.clipboard()
+            if cb is not None:
+                cb.setImage(qimg)
+        return qimg
 
     def toggle_recording(self, monitor_index: int = 0) -> None:
         if self._rec_running:

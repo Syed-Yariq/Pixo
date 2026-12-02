@@ -112,22 +112,22 @@ function Get-MediaSnapshot {
     }
 
     $thumbKey = "$title|$artist|$album"
-    if ($thumbKey -ne $script:lastThumbKey) {
+    if ($thumbKey -ne $script:lastThumbKey -or $script:lastThumbB64 -eq "") {
         $script:lastThumbKey = $thumbKey
         $script:lastThumbB64 = ""
         if ($props -and $props.Thumbnail) {
             try {
                 $stream = Await-WinRT ($props.Thumbnail.OpenReadAsync()) ([Windows.Storage.Streams.IRandomAccessStreamWithContentType])
-                if ($stream -and $stream.Size -gt 0 -and $stream.Size -lt 2097152) {
-                    $size = [uint32]$stream.Size
-                    $reader = [Windows.Storage.Streams.DataReader]::new($stream.GetInputStreamAt(0))
-                    $loaded = Await-WinRT ($reader.LoadAsync($size)) ([uint32])
-                    if ($loaded -gt 0) {
-                        $bytes = New-Object byte[] $loaded
-                        $reader.ReadBytes($bytes)
+                if ($stream -and $stream.Size -gt 0 -and $stream.Size -lt 4194304) {
+                    $netStream = [System.IO.WindowsRuntimeStreamExtensions]::AsStreamForRead($stream.GetInputStreamAt(0))
+                    $ms = New-Object System.IO.MemoryStream
+                    $netStream.CopyTo($ms)
+                    $bytes = $ms.ToArray()
+                    if ($bytes.Length -gt 0) {
                         $script:lastThumbB64 = [Convert]::ToBase64String($bytes)
                     }
-                    $reader.Dispose()
+                    $ms.Dispose()
+                    $netStream.Dispose()
                     $stream.Dispose()
                 }
             } catch {}

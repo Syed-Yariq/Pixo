@@ -185,6 +185,81 @@ class WavySeekBar(QWidget):
 SeekBar = WavySeekBar
 
 
+class SlimVolumeBar(QWidget):
+    """Clean, knobless horizontal white capsule volume bar (like Dynamic Island)."""
+
+    value_changed = pyqtSignal(int)
+
+    def __init__(self, initial: int = 50, height_px: int = 16, bar_h: float = 4.5, parent=None) -> None:
+        super().__init__(parent)
+        self._val = max(0, min(100, initial))
+        self._muted = False
+        self._dragging = False
+        self._bar_h = bar_h
+        self._fill_col = QColor("#FFFFFF")
+        self._track_col = QColor(255, 255, 255, 48)
+        self.setFixedHeight(height_px)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    @property
+    def is_dragging(self) -> bool:
+        return self._dragging
+
+    def set_value(self, val: int, muted: bool = False) -> None:
+        if self._dragging:
+            return
+        self._val = max(0, min(100, int(val)))
+        self._muted = muted
+        self.update()
+
+    def set_colors(self, fill: str | QColor = "#FFFFFF", is_light: bool = False) -> None:
+        self._fill_col = QColor("#1E293B") if is_light else QColor(fill)
+        self._track_col = QColor(15, 23, 42, 42) if is_light else QColor(255, 255, 255, 48)
+        self.update()
+
+    def _update_from_x(self, x: float) -> None:
+        if self.width() <= 0:
+            return
+        ratio = max(0.0, min(1.0, x / self.width()))
+        nv = int(round(ratio * 100))
+        if nv != self._val:
+            self._val = nv
+            self._muted = False
+            self.value_changed.emit(nv)
+            self.update()
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._dragging = True
+            self._update_from_x(event.position().x())
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:
+        if self._dragging:
+            self._update_from_x(event.position().x())
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        self._dragging = False
+
+    def paintEvent(self, event) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setPen(Qt.PenStyle.NoPen)
+
+        w = float(self.width())
+        bh = self._bar_h
+        y = (self.height() - bh) / 2.0
+        r = bh / 2.0
+
+        p.setBrush(self._track_col)
+        p.drawRoundedRect(QRectF(0.0, y, w, bh), r, r)
+
+        if not self._muted and self._val > 0:
+            fw = max(bh, w * (self._val / 100.0))
+            p.setBrush(self._fill_col)
+            p.drawRoundedRect(QRectF(0.0, y, fw, bh), r, r)
+        p.end()
+
+
 class VerticalCapsuleSlider(QWidget):
     """Tall vertical rounded slider capsule."""
 

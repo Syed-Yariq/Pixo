@@ -82,6 +82,16 @@ class NotchTrayController:
 
         self.tray = QSystemTrayIcon(create_tray_icon(), app)
         self.tray.setToolTip("Pixo — Dynamic Island for Windows")
+        if hasattr(window, "own_ram_updated"):
+            window.own_ram_updated.connect(
+                lambda mb: self.tray.setToolTip(f"Pixo — {mb:.1f} MB RAM")
+            )
+        if hasattr(window, "own_ram_updated"):
+            window.own_ram_updated.connect(self._on_ram_updated)
+        if hasattr(window, "own_ram_updated"):
+            window.own_ram_updated.connect(
+                lambda mb: self.tray.setToolTip(f"Pixo — {mb:.1f} MB RAM")
+            )
 
         menu = QMenu()
         act_toggle = QAction("Toggle Notch (Ctrl+Alt+N)", menu)
@@ -119,6 +129,9 @@ class NotchTrayController:
         self.user32.RegisterHotKey(
             None, HOTKEY_TOGGLE_NOTCH, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_N
         )
+
+    def _on_ram_updated(self, ram_mb: float) -> None:
+        self.tray.setToolTip(f"Pixo — {ram_mb:.1f} MB RAM")
 
     def _on_activated(self, reason) -> None:
         if reason in (

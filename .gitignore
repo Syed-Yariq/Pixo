@@ -3,5 +3,8 @@ __pycache__/
 *.pyo
 .pixo_data/
 .notchdeck_data/
+build/
+dist/
+*.spec
 install.cmd
 *.log

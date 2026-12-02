@@ -23,7 +23,7 @@ STARTUP_VALUE_NAME = "Pixo"
 
 @dataclass
 class NotchConfig:
-    config_version: int = 2
+    config_version: int = 3
     theme: str = "black"  # black, obsidian, liquid_glass, acrylic_frost, pastel_aurora
     pet: str = "cat"  # cat, robot, ghost, axolotl, none
     monitor_index: int = 0
@@ -33,7 +33,7 @@ class NotchConfig:
     expanded_width: int = 408
     expanded_height: int = 232
     auto_gaming_strip: bool = True
-    auto_collapse_ms: int = 550
+    auto_collapse_ms: int = 110
     show_clock_in_pill: bool = True
     show_cpu_in_pill: bool = False
     enable_audio_visualizer: bool = True
@@ -73,8 +73,7 @@ def load_config() -> NotchConfig:
             defaults = asdict(NotchConfig())
             saved_ver = int(data.get("config_version", 1) or 1)
             defaults.update({k: v for k, v in data.items() if k in defaults})
-            if saved_ver < 2:
-                # Migrate v1 defaults to compact v2 Pure Black layout
+            if saved_ver < 3:
                 if defaults.get("theme") == "obsidian":
                     defaults["theme"] = "black"
                 if defaults.get("compact_width") in (176, 250):
@@ -85,13 +84,15 @@ def load_config() -> NotchConfig:
                     defaults["expanded_width"] = 408
                 if defaults.get("expanded_height") in (296, 298):
                     defaults["expanded_height"] = 232
-                defaults["config_version"] = 2
+                if defaults.get("auto_collapse_ms") == 550:
+                    defaults["auto_collapse_ms"] = 110
+                defaults["config_version"] = 3
             # Filter out shelf files that no longer exist
             defaults["shelf_files"] = [
                 p for p in defaults.get("shelf_files", []) if os.path.exists(p)
             ]
             cfg = NotchConfig(**defaults)
-            if saved_ver < 2:
+            if saved_ver < 3:
                 save_config(cfg)
             return cfg
         except Exception:
@@ -129,12 +130,16 @@ def set_startup_enabled(enabled: bool, project_root: Path) -> bool:
             winreg.HKEY_CURRENT_USER, STARTUP_REG_PATH, 0, winreg.KEY_SET_VALUE
         ) as key:
             if enabled:
-                python_exe = Path(sys.executable)
-                pythonw = python_exe.with_name("pythonw.exe")
-                exe = str(pythonw if pythonw.exists() else python_exe)
-                entry = str((project_root / "run.py").resolve())
+                if getattr(sys, "frozen", False):
+                    cmd = f'"{Path(sys.executable).resolve()}"'
+                else:
+                    python_exe = Path(sys.executable)
+                    pythonw = python_exe.with_name("pythonw.exe")
+                    exe = str(pythonw if pythonw.exists() else python_exe)
+                    entry = str((project_root / "run.py").resolve())
+                    cmd = f'"{exe}" "{entry}"'
                 winreg.SetValueEx(
-                    key, STARTUP_VALUE_NAME, 0, winreg.REG_SZ, f'"{exe}" "{entry}"'
+                    key, STARTUP_VALUE_NAME, 0, winreg.REG_SZ, cmd
                 )
             else:
                 try:

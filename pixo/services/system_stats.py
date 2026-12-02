@@ -5,6 +5,8 @@ from __future__ import annotations
 import ctypes
 import os
 import subprocess
+import threading
+import time
 import winreg
 from ctypes import POINTER, Structure, byref, c_ulonglong, sizeof, wintypes
 from dataclasses import dataclass, field
@@ -12,6 +14,7 @@ from typing import List, Optional, Tuple
 
 import comtypes
 from comtypes import CLSCTX_ALL, GUID, HRESULT, IUnknown, COMMETHOD
+from PyQt6.QtCore import QThread, pyqtSignal
 
 
 # ---------------- Win32 Structures ----------------
@@ -95,6 +98,7 @@ IID_IMMDeviceEnumerator = GUID("{A95664D2-9614-4F35-A746-DE8DB63617E6}")
 IID_IAudioEndpointVolume = GUID("{5CDF2C82-841E-4546-9722-0CF74078229A}")
 IID_IAudioSessionManager2 = GUID("{77AA99A0-1BD6-484F-8BC7-2C654C9A9B6F}")
 IID_IAudioSessionControl2 = GUID("{BFB7FF88-7239-4FC9-8FA2-07C950BE9C6D}")
+IID_ISimpleAudioVolume = GUID("{87CE5498-68D6-44E5-9215-6DA47EF883D8}")
 
 eRender = 0
 eCapture = 1
@@ -117,6 +121,16 @@ class IAudioEndpointVolume(IUnknown):
         COMMETHOD([], HRESULT, "GetChannelVolumeLevel", (["in"], ctypes.c_uint, "nChannel"), (["out"], POINTER(ctypes.c_float), "pfLevelDB")),
         COMMETHOD([], HRESULT, "GetChannelVolumeLevelScalar", (["in"], ctypes.c_uint, "nChannel"), (["out"], POINTER(ctypes.c_float), "pfLevel")),
         COMMETHOD([], HRESULT, "SetMute", (["in"], wintypes.BOOL, "bMute"), (["in"], POINTER(GUID), "pguidEventContext")),
+        COMMETHOD([], HRESULT, "GetMute", (["out"], POINTER(wintypes.BOOL), "pbMute")),
+    ]
+
+
+class ISimpleAudioVolume(IUnknown):
+    _iid_ = IID_ISimpleAudioVolume
+    _methods_ = [
+        COMMETHOD([], HRESULT, "SetMasterVolume", (["in"], ctypes.c_float, "fLevel"), (["in"], POINTER(GUID), "EventContext")),
+        COMMETHOD([], HRESULT, "GetMasterVolume", (["out"], POINTER(ctypes.c_float), "pfLevel")),
+        COMMETHOD([], HRESULT, "SetMute", (["in"], wintypes.BOOL, "bMute"), (["in"], POINTER(GUID), "EventContext")),
         COMMETHOD([], HRESULT, "GetMute", (["out"], POINTER(wintypes.BOOL), "pbMute")),
     ]
 
@@ -220,6 +234,15 @@ def _prettify_app_name(raw: str) -> str:
     if key in _FRIENDLY_APP_MAP:
         return _FRIENDLY_APP_MAP[key]
     return base or raw
+
+
+@dataclass
+class AudioAppSession:
+    pid: int
+    name: str
+    volume_pct: int
+    muted: bool
+    active: bool
 
 
 @dataclass
@@ -586,8 +609,123 @@ class SystemMonitor:
             stats.mic_active_apps, _ = self.get_mic_apps()
         return stats
 
+    def get_speaker_state(self) -> Tuple[int, bool]:
+        """Lightweight read of default output volume & mute."""
+        spk = self._get_default_endpoint(eRender)
+        if spk is not None:
+            try:
+                return int(round(spk.GetMasterVolumeLevelScalar() * 100)), bool(spk.GetMute())
+            except Exception:
+                pass
+        return 50, False
 
-# ---------------- Brightness & Power Profile Helpers ----------------
+    def get_render_sessions(self) -> List[AudioAppSession]:
+        """Enumerate per-app audio output sessions for the Volume Mixer."""
+        enum = self._get_enumerator()
+        if enum is None:
+            return []
+        sessions: List[AudioAppSession] = []
+        seen_pids: set[int] = set()
+        try:
+            dev = enum.GetDefaultAudioEndpoint(eRender, eConsole)
+            mgr = dev.Activate(byref(IID_IAudioSessionManager2), CLSCTX_ALL, None).QueryInterface(
+                IAudioSessionManager2
+            )
+            senum = mgr.GetSessionEnumerator()
+            for i in range(senum.GetCount()):
+                try:
+                    ctrl = senum.GetSession(i)
+                    state = ctrl.GetState()
+                    if state == 2:  # AudioSessionStateExpired
+                        continue
+                    c2 = ctrl.QueryInterface(IAudioSessionControl2)
+                    pid = int(c2.GetProcessId())
+                    is_sys = False
+                    try:
+                        # IsSystemSoundsSession returns S_OK (0) for system sounds
+                        is_sys = c2.IsSystemSoundsSession() == 0
+                    except Exception:
+                        pass
+                    if is_sys:
+                        name = "System Sounds"
+                    elif pid > 0:
+                        exe = self._pid_to_exe(pid)
+                        name = _prettify_app_name(exe) if exe else f"App ({pid})"
+                    else:
+                        continue
+                    if pid in seen_pids and not is_sys:
+                        continue
+                    seen_pids.add(pid)
+                    sv = ctrl.QueryInterface(ISimpleAudioVolume)
+                    vol_pct = int(round(sv.GetMasterVolume() * 100))
+                    muted = bool(sv.GetMute())
+                    sessions.append(
+                        AudioAppSession(
+                            pid=pid,
+                            name=name,
+                            volume_pct=vol_pct,
+                            muted=muted,
+                            active=(state == 1),
+                        )
+                    )
+                except Exception:
+                    continue
+        except Exception:
+            pass
+        sessions.sort(key=lambda s: (not s.active, s.name.lower()))
+        return sessions
+
+    def set_app_volume(self, pid: int, pct: int) -> None:
+        enum = self._get_enumerator()
+        if enum is None:
+            return
+        scalar = max(0.0, min(1.0, pct / 100.0))
+        try:
+            dev = enum.GetDefaultAudioEndpoint(eRender, eConsole)
+            mgr = dev.Activate(byref(IID_IAudioSessionManager2), CLSCTX_ALL, None).QueryInterface(
+                IAudioSessionManager2
+            )
+            senum = mgr.GetSessionEnumerator()
+            for i in range(senum.GetCount()):
+                try:
+                    ctrl = senum.GetSession(i)
+                    c2 = ctrl.QueryInterface(IAudioSessionControl2)
+                    if int(c2.GetProcessId()) == pid:
+                        sv = ctrl.QueryInterface(ISimpleAudioVolume)
+                        sv.SetMasterVolume(scalar, None)
+                except Exception:
+                    continue
+        except Exception:
+            pass
+
+    def toggle_app_mute(self, pid: int) -> Optional[bool]:
+        enum = self._get_enumerator()
+        if enum is None:
+            return None
+        new_mute: Optional[bool] = None
+        try:
+            dev = enum.GetDefaultAudioEndpoint(eRender, eConsole)
+            mgr = dev.Activate(byref(IID_IAudioSessionManager2), CLSCTX_ALL, None).QueryInterface(
+                IAudioSessionManager2
+            )
+            senum = mgr.GetSessionEnumerator()
+            for i in range(senum.GetCount()):
+                try:
+                    ctrl = senum.GetSession(i)
+                    c2 = ctrl.QueryInterface(IAudioSessionControl2)
+                    if int(c2.GetProcessId()) == pid:
+                        sv = ctrl.QueryInterface(ISimpleAudioVolume)
+                        if new_mute is None:
+                            new_mute = not bool(sv.GetMute())
+                        sv.SetMute(new_mute, None)
+                except Exception:
+                    continue
+        except Exception:
+            pass
+        return new_mute
+
+
+# ---------------- Brightness (DDC/CI + WMI), Process RAM & Power Profile Helpers ----------------
 
 _NO_WIN = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
 
@@ -598,7 +736,105 @@ _POWER_SCHEMES = {
 }
 
 
+class _PHYSICAL_MONITOR(Structure):
+    _fields_ = [
+        ("hPhysicalMonitor", wintypes.HANDLE),
+        ("szPhysicalMonitorDescription", wintypes.WCHAR * 128),
+    ]
+
+
+class _PROCESS_MEMORY_COUNTERS(Structure):
+    _fields_ = [
+        ("cb", wintypes.DWORD),
+        ("PageFaultCount", wintypes.DWORD),
+        ("PeakWorkingSetSize", ctypes.c_size_t),
+        ("WorkingSetSize", ctypes.c_size_t),
+        ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+        ("QuotaPagedPoolUsage", ctypes.c_size_t),
+        ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+        ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+        ("PagefileUsage", ctypes.c_size_t),
+        ("PeakPagefileUsage", ctypes.c_size_t),
+    ]
+
+
+def get_own_ram_mb() -> float:
+    """Return Pixo's own current working set memory usage in MB."""
+    try:
+        k32 = ctypes.windll.kernel32
+        k32.GetCurrentProcess.restype = wintypes.HANDLE
+        psapi = ctypes.windll.psapi
+        psapi.GetProcessMemoryInfo.argtypes = [
+            wintypes.HANDLE,
+            POINTER(_PROCESS_MEMORY_COUNTERS),
+            wintypes.DWORD,
+        ]
+        psapi.GetProcessMemoryInfo.restype = wintypes.BOOL
+
+        pmc = _PROCESS_MEMORY_COUNTERS()
+        pmc.cb = sizeof(_PROCESS_MEMORY_COUNTERS)
+        if psapi.GetProcessMemoryInfo(k32.GetCurrentProcess(), byref(pmc), pmc.cb):
+            return round(pmc.WorkingSetSize / (1024 * 1024), 1)
+    except Exception:
+        pass
+    return 0.0
+
+
+def _ddc_get_brightness(monitor_index: int = 0) -> Optional[int]:
+    try:
+        user32 = ctypes.windll.user32
+        dxva2 = ctypes.windll.dxva2
+        hmon = user32.MonitorFromPoint(wintypes.POINT(100, 100), 2)
+        cnt = wintypes.DWORD(0)
+        if not dxva2.GetNumberOfPhysicalMonitorsFromHMONITOR(hmon, byref(cnt)) or cnt.value == 0:
+            return None
+        arr = (_PHYSICAL_MONITOR * cnt.value)()
+        if not dxva2.GetPhysicalMonitorsFromHMONITOR(hmon, cnt.value, arr):
+            return None
+        try:
+            mn, cur, mx = wintypes.DWORD(), wintypes.DWORD(), wintypes.DWORD()
+            if dxva2.GetMonitorBrightness(arr[0].hPhysicalMonitor, byref(mn), byref(cur), byref(mx)):
+                span = max(1, mx.value - mn.value)
+                return int(round(((cur.value - mn.value) / span) * 100))
+        finally:
+            dxva2.DestroyPhysicalMonitors(cnt.value, arr)
+    except Exception:
+        pass
+    return None
+
+
+def _ddc_set_brightness(pct: int) -> bool:
+    try:
+        user32 = ctypes.windll.user32
+        dxva2 = ctypes.windll.dxva2
+        hmon = user32.MonitorFromPoint(wintypes.POINT(100, 100), 2)
+        cnt = wintypes.DWORD(0)
+        if not dxva2.GetNumberOfPhysicalMonitorsFromHMONITOR(hmon, byref(cnt)) or cnt.value == 0:
+            return False
+        arr = (_PHYSICAL_MONITOR * cnt.value)()
+        if not dxva2.GetPhysicalMonitorsFromHMONITOR(hmon, cnt.value, arr):
+            return False
+        try:
+            mn, cur, mx = wintypes.DWORD(), wintypes.DWORD(), wintypes.DWORD()
+            if dxva2.GetMonitorBrightness(arr[0].hPhysicalMonitor, byref(mn), byref(cur), byref(mx)):
+                target = int(round(mn.value + (max(0, min(100, pct)) / 100.0) * (mx.value - mn.value)))
+                return bool(dxva2.SetMonitorBrightness(arr[0].hPhysicalMonitor, target))
+        finally:
+            dxva2.DestroyPhysicalMonitors(cnt.value, arr)
+    except Exception:
+        pass
+    return False
+
+
+_brightness_lock = threading.Lock()
+_pending_brightness: Optional[int] = None
+_brightness_worker_running = False
+
+
 def get_brightness_pct() -> Optional[int]:
+    val = _ddc_get_brightness()
+    if val is not None:
+        return val
     try:
         out = subprocess.run(
             [
@@ -612,30 +848,51 @@ def get_brightness_pct() -> Optional[int]:
             timeout=1.5,
             creationflags=_NO_WIN,
         )
-        val = out.stdout.strip()
-        if val.isdigit():
-            return max(0, min(100, int(val)))
+        s = out.stdout.strip()
+        if s.isdigit():
+            return max(0, min(100, int(s)))
     except Exception:
         pass
     return None
 
 
+def _brightness_flush_loop() -> None:
+    global _pending_brightness, _brightness_worker_running
+    while True:
+        with _brightness_lock:
+            target = _pending_brightness
+            _pending_brightness = None
+            if target is None:
+                _brightness_worker_running = False
+                return
+        if not _ddc_set_brightness(target):
+            try:
+                subprocess.run(
+                    [
+                        "powershell",
+                        "-NoProfile",
+                        "-Command",
+                        f"(Get-WmiObject -Namespace root/WMI -Class WmiMonitorBrightnessMethods).WmiSetBrightness(1, {target})",
+                    ],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=1.5,
+                    creationflags=_NO_WIN,
+                )
+            except Exception:
+                pass
+        time.sleep(0.04)
+
+
 def set_brightness_pct(pct: int) -> None:
-    pct = max(5, min(100, int(pct)))
-    try:
-        subprocess.Popen(
-            [
-                "powershell",
-                "-NoProfile",
-                "-Command",
-                f"(Get-WmiObject -Namespace root/WMI -Class WmiMonitorBrightnessMethods).WmiSetBrightness(1, {pct})",
-            ],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            creationflags=_NO_WIN,
-        )
-    except Exception:
-        pass
+    """Coalesce slider drags and apply DDC/CI (desktop) or WMI (laptop) brightness asynchronously."""
+    global _pending_brightness, _brightness_worker_running
+    pct = max(0, min(100, int(pct)))
+    with _brightness_lock:
+        _pending_brightness = pct
+        if not _brightness_worker_running:
+            _brightness_worker_running = True
+            threading.Thread(target=_brightness_flush_loop, daemon=True).start()
 
 
 def get_power_profile() -> str:
@@ -668,3 +925,47 @@ def set_power_profile(mode: str) -> None:
         )
     except Exception:
         pass
+
+
+class StatsWorker(QThread):
+    """Background worker sampling Win32/CoreAudio stats & fast volume changes off the GUI thread."""
+
+    stats_ready = pyqtSignal(object, float)  # SystemStats, own_ram_mb
+    audio_changed = pyqtSignal(int, bool)  # volume_pct, speaker_muted
+
+    def __init__(self, own_hwnd_fn, parent=None) -> None:
+        super().__init__(parent)
+        self._own_hwnd_fn = own_hwnd_fn
+        self._running = True
+        self._monitor: Optional[SystemMonitor] = None
+
+    def stop(self) -> None:
+        self._running = False
+        self.wait(1500)
+
+    def run(self) -> None:
+        self._monitor = SystemMonitor()
+        last_mic = 0.0
+        last_full = 0.0
+        prev_vol: Optional[int] = None
+        prev_mute: Optional[bool] = None
+        while self._running:
+            now_m = time.monotonic()
+            try:
+                vol, muted = self._monitor.get_speaker_state()
+                if prev_vol is not None and (vol != prev_vol or muted != prev_mute):
+                    self.audio_changed.emit(vol, muted)
+                prev_vol, prev_mute = vol, muted
+
+                if (now_m - last_full) >= 0.9:
+                    last_full = now_m
+                    scan_mic = (now_m - last_mic) >= 2.0
+                    if scan_mic:
+                        last_mic = now_m
+                    hwnd = self._own_hwnd_fn()
+                    stats = self._monitor.sample(now_m, hwnd, include_mic_apps=scan_mic)
+                    ram_mb = get_own_ram_mb()
+                    self.stats_ready.emit(stats, ram_mb)
+            except Exception:
+                pass
+            self.msleep(140)
