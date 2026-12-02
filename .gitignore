@@ -1,0 +1,7 @@
+__pycache__/
+*.py[cod]
+*.pyo
+.pixo_data/
+.notchdeck_data/
+install.cmd
+*.log

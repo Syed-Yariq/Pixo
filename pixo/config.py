@@ -1,0 +1,128 @@
+"""Configuration, local state persistence, and Windows startup integration."""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+import winreg
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import List
+
+
+_PRIMARY_DIR = Path(os.environ.get("APPDATA", Path.home())) / "Pixo"
+_FALLBACK_DIR = Path(__file__).resolve().parent.parent / ".pixo_data"
+APP_DIR = _PRIMARY_DIR
+CONFIG_PATH = APP_DIR / "config.json"
+SHELF_DIR = APP_DIR / "uploads"
+
+STARTUP_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
+STARTUP_VALUE_NAME = "Pixo"
+
+
+@dataclass
+class NotchConfig:
+    theme: str = "black"  # black, obsidian, liquid_glass, acrylic_frost, pastel_aurora
+    pet: str = "cat"  # cat, robot, ghost, axolotl, none
+    monitor_index: int = 0
+    top_offset: int = 4
+    compact_width: int = 148
+    compact_height: int = 30
+    expanded_width: int = 408
+    expanded_height: int = 232
+    auto_gaming_strip: bool = True
+    auto_collapse_ms: int = 550
+    show_clock_in_pill: bool = True
+    show_cpu_in_pill: bool = False
+    enable_audio_visualizer: bool = True
+    enable_lyrics: bool = True
+    weather_city: str = ""
+    launch_at_startup: bool = False
+    ai_plan_name: str = "Claude Pro"
+    ai_daily_token_limit: int = 500000
+    notes: str = ""
+    shelf_files: List[str] = field(default_factory=list)
+
+
+def ensure_dirs() -> None:
+    global APP_DIR, CONFIG_PATH, SHELF_DIR
+    for candidate in (_PRIMARY_DIR, _FALLBACK_DIR):
+        try:
+            candidate.mkdir(parents=True, exist_ok=True)
+            (candidate / "uploads").mkdir(parents=True, exist_ok=True)
+            APP_DIR = candidate
+            CONFIG_PATH = APP_DIR / "config.json"
+            SHELF_DIR = APP_DIR / "uploads"
+            return
+        except OSError:
+            continue
+
+
+def get_shelf_dir() -> Path:
+    ensure_dirs()
+    return SHELF_DIR
+
+
+def load_config() -> NotchConfig:
+    ensure_dirs()
+    if CONFIG_PATH.exists():
+        try:
+            data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+            defaults = asdict(NotchConfig())
+            defaults.update({k: v for k, v in data.items() if k in defaults})
+            # Filter out shelf files that no longer exist
+            defaults["shelf_files"] = [
+                p for p in defaults.get("shelf_files", []) if os.path.exists(p)
+            ]
+            return NotchConfig(**defaults)
+        except Exception:
+            pass
+    cfg = NotchConfig()
+    cfg.launch_at_startup = is_startup_enabled()
+    return cfg
+
+
+def save_config(cfg: NotchConfig) -> None:
+    ensure_dirs()
+    try:
+        CONFIG_PATH.write_text(
+            json.dumps(asdict(cfg), indent=2, ensure_ascii=False),
+            encoding="utf-8",
+        )
+    except Exception:
+        pass
+
+
+def is_startup_enabled() -> bool:
+    try:
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER, STARTUP_REG_PATH, 0, winreg.KEY_READ
+        ) as key:
+            winreg.QueryValueEx(key, STARTUP_VALUE_NAME)
+            return True
+    except OSError:
+        return False
+
+
+def set_startup_enabled(enabled: bool, project_root: Path) -> bool:
+    try:
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER, STARTUP_REG_PATH, 0, winreg.KEY_SET_VALUE
+        ) as key:
+            if enabled:
+                python_exe = Path(sys.executable)
+                pythonw = python_exe.with_name("pythonw.exe")
+                exe = str(pythonw if pythonw.exists() else python_exe)
+                entry = str((project_root / "run.py").resolve())
+                winreg.SetValueEx(
+                    key, STARTUP_VALUE_NAME, 0, winreg.REG_SZ, f'"{exe}" "{entry}"'
+                )
+            else:
+                try:
+                    winreg.DeleteValue(key, STARTUP_VALUE_NAME)
+                except FileNotFoundError:
+                    pass
+        return True
+    except OSError:
+        return False
