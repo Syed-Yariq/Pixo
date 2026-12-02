@@ -7,6 +7,7 @@ import re
 import shutil
 import sqlite3
 import tempfile
+import threading
 import time
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
@@ -93,6 +94,7 @@ class NotchNotification:
 class NotificationsService(QObject):
     notifications_changed = pyqtSignal()
     toast_pushed = pyqtSignal(object)  # NotchNotification
+    _win_rows_ready = pyqtSignal(object)
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
@@ -107,6 +109,9 @@ class NotificationsService(QObject):
             / "wpndatabase.db"
         )
         self._initial_sync_done = False
+        self._polling_win = False
+        self._last_wpn_sig = None
+        self._win_rows_ready.connect(self._on_win_rows_ready)
 
     def push(self, app: str, title: str, body: str = "", show_toast: bool = True) -> None:
         uid = f"sys_{time.time_ns()}"
@@ -143,10 +148,27 @@ class NotificationsService(QObject):
         return sum(1 for it in self.items if it.unread)
 
     def poll_windows_notifications(self) -> None:
-        """Read recent Windows toast notifications from wpndatabase.db if accessible."""
+        """Read recent Windows toast notifications from wpndatabase.db asynchronously."""
+        if self._polling_win:
+            return
+        self._polling_win = True
+        threading.Thread(target=self._poll_windows_worker, daemon=True).start()
+
+    def _poll_windows_worker(self) -> None:
         try:
             if not self._wpn_db.exists():
+                self._win_rows_ready.emit(None)
                 return
+            wal = Path(str(self._wpn_db) + "-wal")
+            sig = (
+                self._wpn_db.stat().st_mtime_ns,
+                wal.stat().st_mtime_ns if wal.exists() else 0,
+            )
+            if self._initial_sync_done and sig == self._last_wpn_sig:
+                self._win_rows_ready.emit(None)
+                return
+            self._last_wpn_sig = sig
+
             with tempfile.TemporaryDirectory() as tmpdir:
                 copy_db = Path(tmpdir) / "wpn.db"
                 shutil.copy2(self._wpn_db, copy_db)
@@ -185,8 +207,15 @@ class NotificationsService(QObject):
                 )
                 rows = cur.fetchall()
                 conn.close()
+            self._win_rows_ready.emit((rows, display_map))
         except Exception:
+            self._win_rows_ready.emit(None)
+
+    def _on_win_rows_ready(self, data) -> None:
+        self._polling_win = False
+        if not data:
             return
+        rows, display_map = data
 
         new_items: List[NotchNotification] = []
         for nid, hid, handler, payload, arrival in rows:

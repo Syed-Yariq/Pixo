@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import ctypes
 import os
+import threading
 import time
 from typing import List, Optional, Tuple
 
@@ -12,6 +14,7 @@ from PyQt6.QtCore import (
     QPointF,
     QPropertyAnimation,
     QRect,
+    QRectF,
     QSize,
     Qt,
     QTimer,
@@ -196,6 +199,7 @@ class NotchWindow(QWidget):
     mic_toggled = pyqtSignal(bool)
     own_ram_updated = pyqtSignal(float)
     config_changed = pyqtSignal()
+    _hw_controls_ready = pyqtSignal(object, str)
 
     MODE_HIDDEN = "hidden"
     MODE_COMPACT = "compact"
@@ -255,6 +259,22 @@ class NotchWindow(QWidget):
         self._toast_progress = 1.0
         self._ai_snap = AIUsageSnapshot()
 
+        # 120-FPS morph animation state
+        self._animating = False
+        self._anim_timer_active = False
+        self._anim_t0 = 0.0
+        self._anim_dur_s = 0.76
+        self._anim_progress = 1.0
+        self._anim_curve = QEasingCurve(QEasingCurve.Type.OutCubic)
+        self._anim_global_start = QRectF()
+        self._anim_global_end = QRectF()
+        self._anim_global_cur = QRectF()
+        self._anim_r_start = 15.0
+        self._anim_r_end = 20.0
+        self._anim_r_cur = 15.0
+        self._anim_from_snap: Optional[QPixmap] = None
+        self._anim_to_snap: Optional[QPixmap] = None
+
         # Services
         self._sys_mon = SystemMonitor()
         self._stats_worker: Optional[StatsWorker] = None
@@ -278,8 +298,9 @@ class NotchWindow(QWidget):
         self._start_services()
         self._switch_tab(self.TAB_WIDGETS)
         if self.cfg.auto_hide_idle:
-            self._set_mode(self.MODE_HIDDEN)
-        self._reposition(animate=False)
+            self._set_mode(self.MODE_HIDDEN, animate=False)
+        else:
+            self._reposition(animate=False)
 
     # ---------------- Window & Painting ----------------
 
@@ -293,9 +314,10 @@ class NotchWindow(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setAcceptDrops(True)
 
-        self._anim = QPropertyAnimation(self, b"geometry", self)
-        self._anim.setDuration(175)
-        self._anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._anim_timer = QTimer(self)
+        self._anim_timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self._anim_timer.setInterval(8)
+        self._anim_timer.timeout.connect(self._on_anim_tick)
 
         self._tint_anim = QVariantAnimation(self)
         self._tint_anim.setDuration(260)
@@ -365,30 +387,29 @@ class NotchWindow(QWidget):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
 
-        if self._mode == self.MODE_HIDDEN:
-            rect = self.rect().adjusted(1, 0, -1, -1)
+        if self._animating:
+            local = self._anim_global_cur.translated(-self.x(), -self.y())
+            rect = local.adjusted(2.0, 2.0, -2.0, -2.0)
+            radius = max(3.0, min(self._anim_r_cur, rect.height() / 2.0))
+        elif self._mode == self.MODE_HIDDEN:
+            rect = QRectF(self.rect().adjusted(1, 0, -1, -1))
             path = QPainterPath()
-            path.addRoundedRect(float(rect.x()), float(rect.y()), float(rect.width()), float(rect.height()), 3.0, 3.0)
+            path.addRoundedRect(rect.x(), rect.y(), rect.width(), rect.height(), 3.0, 3.0)
             p.setBrush(QColor(8, 9, 12, 215))
             p.setPen(QPen(QColor(255, 255, 255, 34), 1.0))
             p.drawPath(path)
             p.end()
             return
-
-        rect = self.rect().adjusted(2, 2, -2, -2)
-        if self._mode == self.MODE_TOAST:
-            radius = min(rect.height() / 2.0, 24.0)
-        elif self._mode != self.MODE_EXPANDED:
-            radius = min(rect.height() / 2.0, 15.0)
         else:
-            radius = 20.0
+            rect = QRectF(self.rect().adjusted(2, 2, -2, -2))
+            radius = self._pill_radius(self._mode, rect.height())
 
         path = QPainterPath()
         path.addRoundedRect(
-            float(rect.x()),
-            float(rect.y()),
-            float(rect.width()),
-            float(rect.height()),
+            rect.x(),
+            rect.y(),
+            rect.width(),
+            rect.height(),
             radius,
             radius,
         )
@@ -429,17 +450,36 @@ class NotchWindow(QWidget):
             p.fillRect(rect, rg)
             p.restore()
 
+        # Crossfade cached snapshots inside clipped rounded pill during 120-FPS morph
+        if self._animating:
+            p.save()
+            p.setClipPath(path)
+            prog = self._anim_progress
+            if self._anim_from_snap is not None and not self._anim_from_snap.isNull() and prog < 0.42:
+                op = max(0.0, 1.0 - (prog / 0.42))
+                p.setOpacity(op)
+                fx = rect.center().x() - self._anim_from_snap.width() / 2.0
+                fy = rect.top() + max(0.0, (min(rect.height(), float(self._anim_from_snap.height())) - self._anim_from_snap.height()) / 2.0)
+                p.drawPixmap(QPointF(fx, fy), self._anim_from_snap)
+            if self._anim_to_snap is not None and not self._anim_to_snap.isNull() and prog > 0.25:
+                op = min(1.0, (prog - 0.25) / 0.55)
+                p.setOpacity(op)
+                tx = rect.center().x() - self._anim_to_snap.width() / 2.0
+                ty = rect.top() + 3.0
+                p.drawPixmap(QPointF(tx, ty), self._anim_to_snap)
+            p.restore()
+
         if not self._theme.is_light:
             p.setPen(QPen(QColor(255, 255, 255, 18), 1.0))
             p.drawLine(
                 int(rect.left() + radius),
-                rect.top() + 1,
+                int(rect.top() + 1),
                 int(rect.right() - radius),
-                rect.top() + 1,
+                int(rect.top() + 1),
             )
 
         # Bottom countdown bar on Notification Toast Pill
-        if self._mode == self.MODE_TOAST and self._toast_progress > 0.0:
+        if not self._animating and self._mode == self.MODE_TOAST and self._toast_progress > 0.0:
             p.save()
             p.setClipPath(path)
             bar_w = max(8.0, (rect.width() - 48.0) * self._toast_progress)
@@ -575,15 +615,9 @@ class NotchWindow(QWidget):
 
         self._root.addWidget(self._toast_pill_w)
 
-        # 3. Expanded Hub Widget (fixed inner size prevents layout reflow stutter during animation)
+        # 3. Expanded Hub Widget (fixed inner size prevents layout reflow stutter)
         self._exp_w = QWidget()
         self._exp_w.setFixedSize(self.cfg.expanded_width - 16, self.cfg.expanded_height - 10)
-        self._exp_opacity = QGraphicsOpacityEffect(self._exp_w)
-        self._exp_opacity.setOpacity(0.0)
-        self._exp_w.setGraphicsEffect(self._exp_opacity)
-        self._fade_anim = QPropertyAnimation(self._exp_opacity, b"opacity", self)
-        self._fade_anim.setDuration(160)
-        self._fade_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
         self._exp_w.setVisible(False)
         e_lay = QVBoxLayout(self._exp_w)
         e_lay.setContentsMargins(3, 2, 3, 3)
@@ -1566,6 +1600,7 @@ class NotchWindow(QWidget):
         self._dev_test.camera_status.connect(self._cam_status_lbl.setText)
 
         self._ai_svc.usage_updated.connect(self._on_ai_usage_updated)
+        self._hw_controls_ready.connect(self._on_hw_controls_ready)
 
         cb = QApplication.clipboard()
         if cb is not None:
@@ -1615,17 +1650,25 @@ class NotchWindow(QWidget):
             self._online.fetch_weather(self.cfg.weather_city)
 
     def _refresh_hw_controls(self) -> None:
-        br = get_brightness_pct()
+        def _worker() -> None:
+            br = get_brightness_pct()
+            power = get_power_profile()
+            self._hw_controls_ready.emit(br, power)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_hw_controls_ready(self, br, power: str) -> None:
         if br is None:
             self._cap_bright.set_available(False)
         else:
-            self._brightness_pct = br
+            self._brightness_pct = int(br)
             self._cap_bright.set_available(True)
-            self._cap_bright.set_value(br)
-        self._power_mode = get_power_profile()
+            self._cap_bright.set_value(int(br))
+        self._power_mode = power
         self._refresh_power_buttons()
 
     def shutdown(self) -> None:
+        self._end_high_res_timer()
         save_config(self.cfg)
         self._capture.stop_recording()
         self._stats_worker.stop()
@@ -1694,45 +1737,164 @@ class NotchWindow(QWidget):
         y = geo.y() + self.cfg.top_offset
         return QRect(x, y, w, h)
 
-    def _reposition(self, animate: bool = True) -> None:
-        target = self._target_rect(self._mode)
-        if not animate:
-            self.setGeometry(target)
-            return
-        self._anim.stop()
-        self._anim.setStartValue(self.geometry())
-        self._anim.setEndValue(target)
-        self._anim.start()
+    @staticmethod
+    def _pill_radius(mode: str, h: float) -> float:
+        if mode == NotchWindow.MODE_HIDDEN:
+            return 3.0
+        if mode == NotchWindow.MODE_TOAST:
+            return min(h / 2.0, 24.0)
+        if mode == NotchWindow.MODE_EXPANDED:
+            return 20.0
+        return min(h / 2.0, 15.0)
 
-    def _set_mode(self, mode: str) -> None:
-        if self._mode == mode:
-            self._reposition(animate=True)
-            return
-        self._mode = mode
-        is_exp = mode == self.MODE_EXPANDED
+    def _begin_high_res_timer(self) -> None:
+        if not self._anim_timer_active:
+            try:
+                ctypes.windll.winmm.timeBeginPeriod(1)
+            except Exception:
+                pass
+            self._anim_timer_active = True
+
+    def _end_high_res_timer(self) -> None:
+        if self._anim_timer_active:
+            try:
+                ctypes.windll.winmm.timeEndPeriod(1)
+            except Exception:
+                pass
+            self._anim_timer_active = False
+
+    def _show_live_mode_widgets(self, mode: str) -> None:
         self._compact_w.setVisible(mode == self.MODE_COMPACT)
         self._slim_w.setVisible(mode == self.MODE_SLIM)
         self._toast_pill_w.setVisible(mode == self.MODE_TOAST)
-        self._exp_w.setVisible(is_exp)
-
+        self._exp_w.setVisible(mode == self.MODE_EXPANDED)
         if mode == self.MODE_HIDDEN:
             self._root.setContentsMargins(0, 0, 0, 0)
-            self._edge_sensor.start()
         else:
             self._root.setContentsMargins(8, 3, 8, 5)
+        self._root.activate()
+
+    def _start_morph_to(self, mode: str, dur_s: float) -> None:
+        target = self._target_rect(mode)
+        if not self.isVisible():
+            self._animating = False
+            self._anim_timer.stop()
+            self._end_high_res_timer()
+            self.setGeometry(target)
+            self._show_live_mode_widgets(mode)
+            return
+
+        # Capture current surface before hiding child widgets
+        if self._animating:
+            start_g = QRectF(self._anim_global_cur)
+            r_start = self._anim_r_cur
+            from_snap = None
+        else:
+            start_g = QRectF(self.geometry())
+            r_start = self._pill_radius(self._mode, start_g.height())
+            from_snap = None
+            if self._mode not in (self.MODE_HIDDEN,) and start_g.width() > 20 and start_g.height() > 10:
+                from_snap = self.grab()
+
+        to_snap = None
+        cw = max(80, target.width() - 16)
+        ch = max(20, target.height() - 8)
+        if mode == self.MODE_EXPANDED:
+            self._exp_w.ensurePolished()
+            to_snap = self._exp_w.grab()
+        elif mode == self.MODE_TOAST:
+            self._toast_pill_w.resize(cw, ch)
+            self._toast_pill_w.ensurePolished()
+            to_snap = self._toast_pill_w.grab()
+        elif mode == self.MODE_COMPACT:
+            self._compact_w.resize(cw, ch)
+            self._compact_w.ensurePolished()
+            to_snap = self._compact_w.grab()
+
+        self._anim_global_start = start_g
+        self._anim_global_cur = QRectF(start_g)
+        self._anim_global_end = QRectF(target)
+        self._anim_r_start = r_start
+        self._anim_r_end = self._pill_radius(mode, float(target.height()))
+        self._anim_r_cur = r_start
+        self._anim_dur_s = max(0.20, dur_s)
+        self._anim_t0 = time.perf_counter()
+        self._anim_progress = 0.0
+        self._anim_from_snap = from_snap
+        self._anim_to_snap = to_snap
+        self._animating = True
+
+        # Hide live children and resize outer transparent canvas ONCE to union rect
+        for child in (self._compact_w, self._slim_w, self._toast_pill_w, self._exp_w):
+            child.setVisible(False)
+        union_r = start_g.toRect().united(target)
+        self.setGeometry(union_r)
+        self._begin_high_res_timer()
+        self._anim_timer.start()
+        self.update()
+
+    def _on_anim_tick(self) -> None:
+        if not self._animating:
+            self._anim_timer.stop()
+            return
+        raw_p = min(1.0, (time.perf_counter() - self._anim_t0) / self._anim_dur_s)
+        e = self._anim_curve.valueForProgress(raw_p)
+        sr, er = self._anim_global_start, self._anim_global_end
+        self._anim_global_cur = QRectF(
+            sr.x() + (er.x() - sr.x()) * e,
+            sr.y() + (er.y() - sr.y()) * e,
+            sr.width() + (er.width() - sr.width()) * e,
+            sr.height() + (er.height() - sr.height()) * e,
+        )
+        self._anim_r_cur = self._anim_r_start + (self._anim_r_end - self._anim_r_start) * e
+        self._anim_progress = raw_p
+        self.update()
+        if raw_p >= 1.0:
+            self._finish_anim()
+
+    def _finish_anim(self) -> None:
+        self._animating = False
+        self._anim_timer.stop()
+        self._end_high_res_timer()
+        self._anim_from_snap = None
+        self._anim_to_snap = None
+        target = self._anim_global_end.toRect()
+        self._show_live_mode_widgets(self._mode)
+        self.setMinimumSize(0, 0)
+        if target.isValid():
+            self.setGeometry(target)
+        self.update()
+
+    def _reposition(self, animate: bool = True) -> None:
+        target = self._target_rect(self._mode)
+        if not animate:
+            self._animating = False
+            self._anim_timer.stop()
+            self._end_high_res_timer()
+            self.setGeometry(target)
+            self._show_live_mode_widgets(self._mode)
+            return
+        if self._animating and self._anim_global_end.toRect() == target:
+            return
+        self._start_morph_to(self._mode, 0.36)
+
+    def _set_mode(self, mode: str, animate: bool = True) -> None:
+        if self._mode == mode:
+            self._reposition(animate=animate)
+            return
+        prev = self._mode
+        self._mode = mode
+        is_exp = mode == self.MODE_EXPANDED
+
+        if mode == self.MODE_HIDDEN:
+            self._edge_sensor.start()
+        else:
             self._edge_sensor.stop()
 
-        self._fade_anim.stop()
-        if is_exp:
-            self._exp_opacity.setOpacity(0.0)
-            self._fade_anim.setStartValue(0.0)
-            self._fade_anim.setEndValue(1.0)
-            self._fade_anim.start()
-            if not self._pinned:
-                self._hover_watchdog.start()
+        if is_exp and not self._pinned:
+            self._hover_watchdog.start()
         else:
             self._hover_watchdog.stop()
-            self._exp_opacity.setOpacity(0.0)
 
         if not is_exp:
             self._dev_test.stop_mic_monitor()
@@ -1741,8 +1903,17 @@ class NotchWindow(QWidget):
         elif self._current_tab == self.TAB_AI:
             self._ai_svc.refresh_async()
         self._update_tint_target()
-        self._reposition(animate=True)
-        self.update()
+
+        if not animate:
+            self._reposition(animate=False)
+        else:
+            if mode in (self.MODE_EXPANDED, self.MODE_TOAST):
+                dur_s = 0.76
+            elif prev in (self.MODE_EXPANDED, self.MODE_TOAST):
+                dur_s = 0.62
+            else:
+                dur_s = 0.48
+            self._start_morph_to(mode, dur_s)
 
     def _check_top_edge_hover(self) -> None:
         if self._mode != self.MODE_HIDDEN:
@@ -1787,7 +1958,8 @@ class NotchWindow(QWidget):
         if QApplication.activePopupWidget() is not None:
             return
         pos = QCursor.pos()
-        if not self.geometry().adjusted(-8, -8, 8, 10).contains(pos):
+        bound = (self._anim_global_cur.toRect() if self._animating else self.geometry()).adjusted(-8, -8, 8, 10)
+        if not bound.contains(pos):
             self._hover_active = False
             if not self._collapse_timer.isActive():
                 self._collapse_timer.start(self.cfg.auto_collapse_ms)
