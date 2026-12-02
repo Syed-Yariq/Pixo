@@ -3,11 +3,41 @@
 from __future__ import annotations
 
 import datetime
+import math
 from typing import List
 
-from PyQt6.QtCore import QPointF, QRectF, Qt, pyqtSignal
-from PyQt6.QtGui import QColor, QFont, QMouseEvent, QPainter, QPainterPath, QPen
+from PyQt6.QtCore import QPointF, QRectF, Qt, QTimer, pyqtSignal
+from PyQt6.QtGui import QColor, QFont, QMouseEvent, QPainter, QPainterPath, QPen, QPixmap
 from PyQt6.QtWidgets import QFrame, QHBoxLayout, QLabel, QVBoxLayout, QWidget
+
+
+def extract_dominant_color(pix: QPixmap | None, fallback: str = "#818CF8") -> QColor:
+    """Extract a rich dominant accent color from album art QPixmap."""
+    if pix is None or pix.isNull():
+        return QColor(fallback)
+    small = pix.scaled(16, 16, Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.FastTransformation).toImage()
+    best_r = best_g = best_b = 0.0
+    total_w = 0.0
+    for y in range(small.height()):
+        for x in range(small.width()):
+            c = small.pixelColor(x, y)
+            h, s, v, _ = c.getHsvF()
+            if v < 0.14 or v > 0.95:
+                continue
+            weight = 0.25 + (s * s) * 2.5
+            best_r += c.red() * weight
+            best_g += c.green() * weight
+            best_b += c.blue() * weight
+            total_w += weight
+    if total_w <= 0.0:
+        return QColor(fallback)
+    col = QColor(int(best_r / total_w), int(best_g / total_w), int(best_b / total_w))
+    h, s, v, a = col.getHsvF()
+    # Ensure pleasant vividness and readability
+    s = max(0.38, min(0.85, s))
+    v = max(0.55, min(0.88, v))
+    col.setHsvF(max(0.0, h), s, v, 1.0)
+    return col
 
 
 class SpectrumWidget(QWidget):
@@ -21,9 +51,9 @@ class SpectrumWidget(QWidget):
         self._accent = QColor("#818CF8")
         self._playing = False
         if compact:
-            self.setFixedSize(num_bars * 4 + 2, 16)
+            self.setFixedSize(num_bars * 4 + 2, 14)
         else:
-            self.setFixedHeight(26)
+            self.setFixedHeight(22)
 
     def set_accent(self, hex_color: str) -> None:
         self._accent = QColor(hex_color)
@@ -68,8 +98,8 @@ class SpectrumWidget(QWidget):
         p.end()
 
 
-class SeekBar(QWidget):
-    """Clickable rounded media progress bar."""
+class WavySeekBar(QWidget):
+    """Animated wavy media progress bar matching modern Dynamic Island players."""
 
     seek_requested = pyqtSignal(int)
 
@@ -77,20 +107,39 @@ class SeekBar(QWidget):
         super().__init__(parent)
         self._pos = 0
         self._dur = 0
-        self._accent = QColor("#818CF8")
-        self._track = QColor(255, 255, 255, 36)
-        self.setFixedHeight(12)
+        self._phase = 0.0
+        self._playing = False
+        self._accent = QColor("#F5B041")
+        self._track = QColor(255, 255, 255, 55)
+        self.setFixedHeight(16)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
 
-    def set_colors(self, accent: str, is_light: bool = False) -> None:
+        self._wave_timer = QTimer(self)
+        self._wave_timer.timeout.connect(self._step_wave)
+        self._wave_timer.setInterval(45)
+
+    def set_colors(self, accent: str | QColor, is_light: bool = False) -> None:
         self._accent = QColor(accent)
-        self._track = QColor(15, 23, 42, 35) if is_light else QColor(255, 255, 255, 36)
+        self._track = QColor(15, 23, 42, 42) if is_light else QColor(255, 255, 255, 55)
+        self.update()
+
+    def set_playing(self, playing: bool) -> None:
+        self._playing = playing
+        if playing and not self._wave_timer.isActive():
+            self._wave_timer.start()
+        elif not playing and self._wave_timer.isActive():
+            self._wave_timer.stop()
         self.update()
 
     def set_progress(self, pos: int, dur: int) -> None:
         self._pos = max(0, pos)
         self._dur = max(0, dur)
         self.update()
+
+    def _step_wave(self) -> None:
+        if self._playing and self.isVisible():
+            self._phase = (self._phase + 0.25) % (2.0 * math.pi)
+            self.update()
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
         if self._dur > 0 and self.width() > 0:
@@ -100,25 +149,44 @@ class SeekBar(QWidget):
     def paintEvent(self, event) -> None:
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
+
+        w = float(self.width())
+        cy = self.height() / 2.0
+        frac = max(0.0, min(1.0, self._pos / self._dur)) if self._dur > 0 else 0.0
+        thumb_x = max(4.0, min(w - 4.0, w * frac)) if self._dur > 0 else 4.0
+
+        # Unplayed straight line on right
+        p.setPen(QPen(self._track, 2.2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        p.drawLine(QPointF(thumb_x, cy), QPointF(w - 2.0, cy))
+
+        # Played wavy path on left
+        if thumb_x > 4.0:
+            amp = 2.6 if self._playing else 1.4
+            freq = 0.28
+            path = QPainterPath()
+            x = 2.0
+            y0 = cy + amp * math.sin(x * freq - self._phase)
+            path.moveTo(x, y0)
+            step = 2.5
+            while x < thumb_x - 2.0:
+                x = min(thumb_x - 2.0, x + step)
+                y = cy + amp * math.sin(x * freq - self._phase)
+                path.lineTo(x, y)
+            p.setPen(QPen(self._accent, 2.4, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+            p.drawPath(path)
+
+        # Crisp vertical pill thumb
         p.setPen(Qt.PenStyle.NoPen)
-
-        h = 5
-        y = (self.height() - h) // 2
-        w = self.width()
-
-        p.setBrush(self._track)
-        p.drawRoundedRect(0, y, w, h, 2.5, 2.5)
-
-        if self._dur > 0:
-            frac = max(0.0, min(1.0, self._pos / self._dur))
-            fw = max(6 if frac > 0 else 0, int(w * frac))
-            p.setBrush(self._accent)
-            p.drawRoundedRect(0, y, fw, h, 2.5, 2.5)
+        p.setBrush(QColor("#FFFFFF"))
+        p.drawRoundedRect(QRectF(thumb_x - 1.5, cy - 6.0, 3.0, 12.0), 1.5, 1.5)
         p.end()
 
 
+SeekBar = WavySeekBar
+
+
 class VerticalCapsuleSlider(QWidget):
-    """Tall vertical rounded slider capsule inspired by Control Center / NotchPixel."""
+    """Tall vertical rounded slider capsule."""
 
     value_changed = pyqtSignal(int)
 
@@ -129,7 +197,7 @@ class VerticalCapsuleSlider(QWidget):
         self._enabled = True
         self._dragging = False
         self._light_mode = False
-        self.setFixedSize(62, 134)
+        self.setFixedSize(50, 108)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
 
     def set_value(self, val: int) -> None:
@@ -171,7 +239,7 @@ class VerticalCapsuleSlider(QWidget):
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
 
         w, h = self.width(), self.height()
-        r = 16.0
+        r = 14.0
         clip = QPainterPath()
         clip.addRoundedRect(0.0, 0.0, float(w), float(h), r, r)
         p.setClipPath(clip)
@@ -184,24 +252,22 @@ class VerticalCapsuleSlider(QWidget):
             fill_col = QColor("#1E293B") if self._light_mode else QColor("#F1F0EA")
             p.fillRect(0, h - fill_h, w, fill_h, fill_col)
 
-        # Top percentage label
         p.setPen(QColor("#64748B") if self._light_mode else QColor(255, 255, 255, 130))
-        p.setFont(QFont("Segoe UI", 9, QFont.Weight.DemiBold))
+        p.setFont(QFont("Segoe UI", 8, QFont.Weight.DemiBold))
         txt = f"{self._val}%" if self._enabled else "N/A"
-        p.drawText(QRectF(0, 8, w, 18), Qt.AlignmentFlag.AlignCenter, txt)
+        p.drawText(QRectF(0, 6, w, 16), Qt.AlignmentFlag.AlignCenter, txt)
 
-        # Bottom glyph
-        glyph_col = QColor("#FFFFFF") if (self._light_mode and fill_h > 28) else (
-            QColor("#111318") if (not self._light_mode and fill_h > 28) else QColor("#94A3B8")
+        glyph_col = QColor("#FFFFFF") if (self._light_mode and fill_h > 24) else (
+            QColor("#111318") if (not self._light_mode and fill_h > 24) else QColor("#94A3B8")
         )
         p.setPen(glyph_col)
-        p.setFont(QFont("Segoe UI Symbol", 14))
-        p.drawText(QRectF(0, h - 32, w, 24), Qt.AlignmentFlag.AlignCenter, self._icon)
+        p.setFont(QFont("Segoe UI Symbol", 12))
+        p.drawText(QRectF(0, h - 26, w, 20), Qt.AlignmentFlag.AlignCenter, self._icon)
         p.end()
 
 
 class CircularTimerRing(QWidget):
-    """Circular countdown progress ring."""
+    """Compact circular countdown progress ring."""
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
@@ -209,7 +275,7 @@ class CircularTimerRing(QWidget):
         self._text = "25:00"
         self._accent = QColor("#818CF8")
         self._text_color = QColor("#F8FAFC")
-        self.setFixedSize(64, 64)
+        self.setFixedSize(50, 50)
 
     def set_state(self, progress: float, text: str, accent: str, text_color: str) -> None:
         self._progress = max(0.0, min(1.0, progress))
@@ -222,16 +288,16 @@ class CircularTimerRing(QWidget):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
 
-        rect = QRectF(5, 5, self.width() - 10, self.height() - 10)
-        p.setPen(QPen(QColor(148, 163, 184, 48), 4.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        rect = QRectF(4, 4, self.width() - 8, self.height() - 8)
+        p.setPen(QPen(QColor(148, 163, 184, 48), 3.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
         p.drawEllipse(rect)
 
         if self._progress > 0:
-            p.setPen(QPen(self._accent, 4.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            p.setPen(QPen(self._accent, 3.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
             p.drawArc(rect, 90 * 16, int(-self._progress * 360 * 16))
 
         p.setPen(self._text_color)
-        p.setFont(QFont("Segoe UI", 10, QFont.Weight.Bold))
+        p.setFont(QFont("Segoe UI", 9, QFont.Weight.Bold))
         p.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, self._text)
         p.end()
 
@@ -246,7 +312,7 @@ class ThinMetricLine(QWidget):
         self._pct = 0.0
         self._val_text = "0%"
         self._text_col = "#F8FAFC"
-        self.setFixedHeight(20)
+        self.setFixedHeight(16)
 
     def set_metric(self, pct: float, val_text: str, text_col: str = "#F8FAFC") -> None:
         self._pct = max(0.0, min(100.0, pct))
@@ -259,28 +325,28 @@ class ThinMetricLine(QWidget):
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
 
         p.setPen(QColor("#94A3B8"))
-        p.setFont(QFont("Segoe UI", 9, QFont.Weight.DemiBold))
-        p.drawText(QRectF(0, 0, 34, self.height()), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, self._label)
+        p.setFont(QFont("Segoe UI", 8, QFont.Weight.DemiBold))
+        p.drawText(QRectF(0, 0, 32, self.height()), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, self._label)
 
-        bar_x = 38
-        bar_w = max(20, self.width() - 82)
+        bar_x = 34
+        bar_w = max(16, self.width() - 74)
         cy = self.height() / 2.0
 
-        p.setPen(QPen(QColor(148, 163, 184, 42), 2.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        p.setPen(QPen(QColor(148, 163, 184, 42), 2.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
         p.drawLine(QPointF(bar_x, cy), QPointF(bar_x + bar_w, cy))
 
         fill_w = max(4.0, bar_w * (self._pct / 100.0))
-        p.setPen(QPen(self._color, 2.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        p.setPen(QPen(self._color, 2.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
         p.drawLine(QPointF(bar_x, cy), QPointF(bar_x + fill_w, cy))
 
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(self._color)
-        p.drawEllipse(QPointF(bar_x + fill_w, cy), 3.2, 3.2)
+        p.drawEllipse(QPointF(bar_x + fill_w, cy), 2.6, 2.6)
 
         p.setPen(QColor(self._text_col))
-        p.setFont(QFont("Segoe UI", 9, QFont.Weight.Bold))
+        p.setFont(QFont("Segoe UI", 8, QFont.Weight.Bold))
         p.drawText(
-            QRectF(self.width() - 40, 0, 40, self.height()),
+            QRectF(self.width() - 36, 0, 36, self.height()),
             Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight,
             self._val_text,
         )
@@ -288,32 +354,32 @@ class ThinMetricLine(QWidget):
 
 
 class CalendarCard(QFrame):
-    """Bento Calendar card showing today's date, week number, and 7-day strip."""
+    """Compact Bento Calendar card showing today's date, week number, and 7-day strip."""
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self.setObjectName("card")
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(11, 9, 11, 9)
-        lay.setSpacing(6)
+        lay.setContentsMargins(9, 6, 9, 6)
+        lay.setSpacing(4)
 
         top = QHBoxLayout()
-        top.setSpacing(6)
+        top.setSpacing(5)
         self._lbl_day_num = QLabel("2")
-        self._lbl_day_num.setStyleSheet("font-size: 24px; font-weight: 700; line-height: 1;")
+        self._lbl_day_num.setStyleSheet("font-size: 20px; font-weight: 700; line-height: 1;")
         meta = QVBoxLayout()
         meta.setSpacing(0)
         self._lbl_dow = QLabel("WED")
-        self._lbl_dow.setStyleSheet("font-size: 10px; font-weight: 700;")
+        self._lbl_dow.setStyleSheet("font-size: 9px; font-weight: 700;")
         self._lbl_mon = QLabel("DEC")
         self._lbl_mon.setObjectName("muted")
-        self._lbl_mon.setStyleSheet("font-size: 10px; font-weight: 600;")
+        self._lbl_mon.setStyleSheet("font-size: 9px; font-weight: 600;")
         meta.addWidget(self._lbl_dow)
         meta.addWidget(self._lbl_mon)
 
         self._lbl_week = QLabel("Week 49")
         self._lbl_week.setObjectName("muted")
-        self._lbl_week.setStyleSheet("font-size: 10px; font-weight: 600;")
+        self._lbl_week.setStyleSheet("font-size: 9px; font-weight: 600;")
 
         top.addWidget(self._lbl_day_num)
         top.addLayout(meta)
@@ -322,21 +388,21 @@ class CalendarCard(QFrame):
         lay.addLayout(top)
 
         self._strip_row = QHBoxLayout()
-        self._strip_row.setSpacing(3)
+        self._strip_row.setSpacing(2)
         self._day_cols: List[tuple[QLabel, QLabel, QFrame]] = []
         for _ in range(7):
             col = QFrame()
-            col.setStyleSheet("border-radius: 7px;")
+            col.setStyleSheet("border-radius: 6px;")
             cl = QVBoxLayout(col)
-            cl.setContentsMargins(2, 2, 2, 2)
-            cl.setSpacing(1)
+            cl.setContentsMargins(1, 1, 1, 1)
+            cl.setSpacing(0)
             ld = QLabel("S")
             ld.setAlignment(Qt.AlignmentFlag.AlignCenter)
             ld.setObjectName("muted")
-            ld.setStyleSheet("font-size: 9px; font-weight: 600;")
+            ld.setStyleSheet("font-size: 8px; font-weight: 600;")
             ln = QLabel("1")
             ln.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            ln.setStyleSheet("font-size: 10px; font-weight: 700;")
+            ln.setStyleSheet("font-size: 9px; font-weight: 700;")
             cl.addWidget(ld)
             cl.addWidget(ln)
             self._day_cols.append((ld, ln, col))
@@ -351,7 +417,6 @@ class CalendarCard(QFrame):
         self._lbl_mon.setText(today.strftime("%b").upper())
         self._lbl_week.setText(f"Week {today.isocalendar().week}")
 
-        # Start strip on Sunday
         days_since_sun = (today.weekday() + 1) % 7
         sunday = today - datetime.timedelta(days=days_since_sun)
         letters = ["S", "M", "T", "W", "T", "F", "S"]
@@ -361,13 +426,13 @@ class CalendarCard(QFrame):
             ld.setText(letters[i])
             ln.setText(str(d.day))
             if d == today:
-                col.setStyleSheet(f"background: {accent}; border-radius: 7px;")
-                ld.setStyleSheet("font-size: 9px; font-weight: 700; color: #FFFFFF;")
-                ln.setStyleSheet("font-size: 10px; font-weight: 700; color: #FFFFFF;")
+                col.setStyleSheet(f"background: {accent}; border-radius: 6px;")
+                ld.setStyleSheet("font-size: 8px; font-weight: 700; color: #FFFFFF;")
+                ln.setStyleSheet("font-size: 9px; font-weight: 700; color: #FFFFFF;")
             else:
-                col.setStyleSheet("background: transparent; border-radius: 7px;")
-                ld.setStyleSheet("font-size: 9px; font-weight: 600; color: #94A3B8;")
-                ln.setStyleSheet("font-size: 10px; font-weight: 600;")
+                col.setStyleSheet("background: transparent; border-radius: 6px;")
+                ld.setStyleSheet("font-size: 8px; font-weight: 600; color: #94A3B8;")
+                ln.setStyleSheet("font-size: 9px; font-weight: 600;")
 
 
 class MicVuMeter(QWidget):
@@ -376,7 +441,7 @@ class MicVuMeter(QWidget):
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self._level = 0.0
-        self.setFixedHeight(10)
+        self.setFixedHeight(8)
 
     def set_level(self, lvl: float) -> None:
         self._level = max(0.0, min(1.0, float(lvl)))
@@ -387,19 +452,21 @@ class MicVuMeter(QWidget):
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(QColor(148, 163, 184, 42))
-        p.drawRoundedRect(0, 0, self.width(), self.height(), 5, 5)
+        p.drawRoundedRect(0, 0, self.width(), self.height(), 4, 4)
         fw = int(self.width() * self._level)
         if fw > 0:
-            col = QColor("#34D399") if self._level < 0.72 else (QColor("#FBBF24") if self._level < 0.9 else QColor("#FB7185"))
+            col = (
+                QColor("#34D399")
+                if self._level < 0.72
+                else (QColor("#FBBF24") if self._level < 0.9 else QColor("#FB7185"))
+            )
             p.setBrush(col)
-            p.drawRoundedRect(0, 0, fw, self.height(), 5, 5)
+            p.drawRoundedRect(0, 0, fw, self.height(), 4, 4)
         p.end()
 
 
 def rounded_pixmap(pix, size: int, radius: int = 10):
     """Clip a QPixmap to a rounded square."""
-    from PyQt6.QtGui import QPixmap
-
     if pix is None or pix.isNull():
         return None
     scaled = pix.scaled(

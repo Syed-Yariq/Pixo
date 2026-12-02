@@ -11,10 +11,10 @@ from PyQt6.QtCore import (
     QMimeData,
     QPropertyAnimation,
     QRect,
-    QSize,
     Qt,
     QTimer,
     QUrl,
+    QVariantAnimation,
     pyqtSignal,
 )
 from PyQt6.QtGui import (
@@ -42,6 +42,7 @@ from PyQt6.QtWidgets import (
     QLineEdit,
     QPushButton,
     QScrollArea,
+    QSlider,
     QSpinBox,
     QStackedWidget,
     QTextEdit,
@@ -50,11 +51,16 @@ from PyQt6.QtWidgets import (
 )
 
 from pixo.config import NotchConfig, save_config, set_startup_enabled
+from pixo.services.ai_usage_service import AIUsageService, AIUsageSnapshot, fmt_tokens
 from pixo.services.audio_viz import AudioSpectrumMonitor
 from pixo.services.capture_service import CaptureService
 from pixo.services.device_test_service import DeviceTestService
 from pixo.services.media_service import MediaInfo, MediaService
-from pixo.services.notifications_service import NotchNotification, NotificationsService
+from pixo.services.notifications_service import (
+    NotchNotification,
+    NotificationsService,
+    app_brand_color,
+)
 from pixo.services.online_info import OnlineInfoService
 from pixo.services.system_stats import (
     SystemMonitor,
@@ -72,10 +78,11 @@ from pixo.ui.widgets import (
     CalendarCard,
     CircularTimerRing,
     MicVuMeter,
-    SeekBar,
     SpectrumWidget,
     ThinMetricLine,
     VerticalCapsuleSlider,
+    WavySeekBar,
+    extract_dominant_color,
     rounded_pixmap,
 )
 from pixo.utils.qr import render_qr_pixmap
@@ -87,7 +94,7 @@ def _fmt_time(sec: int) -> str:
     h, m = divmod(m, 60)
     if h > 0:
         return f"{h}:{m:02d}:{s:02d}"
-    return f"{m:02d}:{s:02d}"
+    return f"{m}:{s:02d}"
 
 
 def _fmt_size(path: str) -> str:
@@ -103,7 +110,7 @@ def _fmt_size(path: str) -> str:
 
 
 class _NavIconButton(QWidget):
-    """Crisp icon tab button with an active dot indicator underneath."""
+    """Crisp icon tab button with active dot underneath."""
 
     clicked = pyqtSignal()
 
@@ -114,22 +121,22 @@ class _NavIconButton(QWidget):
         self._badge = False
         self._hovered = False
         self.setToolTip(tooltip)
-        self.setFixedSize(34, 30)
+        self.setFixedSize(28, 26)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
 
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(0, 2, 0, 2)
+        lay.setContentsMargins(0, 2, 0, 1)
         lay.setSpacing(2)
         lay.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
         self._icon_lbl = QLabel()
-        self._icon_lbl.setFixedSize(20, 20)
+        self._icon_lbl.setFixedSize(16, 16)
         self._icon_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         lay.addWidget(self._icon_lbl, 0, Qt.AlignmentFlag.AlignCenter)
 
         self._dot = QLabel()
-        self._dot.setFixedSize(4, 4)
-        self._dot.setStyleSheet("border-radius: 2px; background: transparent;")
+        self._dot.setFixedSize(3, 3)
+        self._dot.setStyleSheet("border-radius: 1.5px; background: transparent;")
         lay.addWidget(self._dot, 0, Qt.AlignmentFlag.AlignCenter)
 
         self.refresh_colors("#94A3B8", "#F8FAFC")
@@ -144,9 +151,9 @@ class _NavIconButton(QWidget):
 
     def refresh_colors(self, inactive_col: str, active_col: str) -> None:
         col = active_col if self._active else inactive_col
-        self._icon_lbl.setPixmap(draw_icon(self._kind, col, 18).pixmap(18, 18))
+        self._icon_lbl.setPixmap(draw_icon(self._kind, col, 16).pixmap(16, 16))
         self._dot.setStyleSheet(
-            f"border-radius: 2px; background: {active_col if self._active else 'transparent'};"
+            f"border-radius: 1.5px; background: {active_col if self._active else 'transparent'};"
         )
 
     def enterEvent(self, event) -> None:
@@ -169,11 +176,11 @@ class _NavIconButton(QWidget):
         if self._hovered or self._active:
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(QColor(255, 255, 255, 18 if self._active else 10))
-            p.drawRoundedRect(1, 0, self.width() - 2, self.height() - 4, 8, 8)
+            p.drawRoundedRect(1, 0, self.width() - 2, self.height() - 3, 7, 7)
         if self._badge:
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(QColor("#FB7185"))
-            p.drawEllipse(self.width() - 9, 3, 5, 5)
+            p.drawEllipse(self.width() - 8, 2, 4, 4)
         p.end()
 
 
@@ -193,7 +200,8 @@ class NotchWindow(QWidget):
     TAB_CONTROLS = 5
     TAB_CAPTURE = 6
     TAB_TEST = 7
-    TAB_SETTINGS = 8
+    TAB_AI = 8
+    TAB_SETTINGS = 9
 
     def __init__(self, cfg: NotchConfig, project_root) -> None:
         super().__init__()
@@ -211,42 +219,36 @@ class NotchWindow(QWidget):
         self._media = MediaInfo()
         self._media_art_pix: Optional[QPixmap] = None
         self._last_art_key = ""
+        self._media_accent = QColor("#F5B041")
+        self._bg_tint_strength = 0.0
+
         self._stats = SystemStats()
         self._prev_mic_apps: set[str] = set()
         self._last_mic_scan = 0.0
         self._power_mode = "balanced"
         self._brightness_pct: Optional[int] = None
 
-        self._lyrics_key = ""
-        self._lyrics_lines: List[Tuple[int, str]] = []
-
-        # Focus Timer state
         self._timer_total_sec = 25 * 60
         self._timer_left_sec = 25 * 60
         self._timer_running = False
 
-        # Clipboard history: list of (text, timestamp_str, pinned)
         self._clip_items: List[dict] = []
         self._ignore_next_clip = False
 
-        # Weather text
         self._weather_temp = "--°"
         self._weather_desc = "Loading..."
-
-        # Recording pill state
         self._rec_elapsed = 0
-
-        # Toast banner state
-        self._toast_text = ""
+        self._ai_snap = AIUsageSnapshot()
 
         # Services
         self._sys_mon = SystemMonitor()
         self._media_svc = MediaService(self)
-        self._audio_viz = AudioSpectrumMonitor(num_bars=12, parent=self)
+        self._audio_viz = AudioSpectrumMonitor(num_bars=10, parent=self)
         self._online = OnlineInfoService(self)
         self._notifs = NotificationsService(self)
         self._capture = CaptureService(self)
         self._dev_test = DeviceTestService(self)
+        self._ai_svc = AIUsageService(self)
         self._wifi_share = WifiShareServer(
             get_files=lambda: list(self.cfg.shelf_files),
             on_file_uploaded=self._on_phone_upload,
@@ -273,8 +275,13 @@ class NotchWindow(QWidget):
         self.setAcceptDrops(True)
 
         self._anim = QPropertyAnimation(self, b"geometry", self)
-        self._anim.setDuration(220)
-        self._anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._anim.setDuration(250)
+        self._anim.setEasingCurve(QEasingCurve.Type.OutExpo)
+
+        self._tint_anim = QVariantAnimation(self)
+        self._tint_anim.setDuration(320)
+        self._tint_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._tint_anim.valueChanged.connect(self._on_tint_step)
 
         self._collapse_timer = QTimer(self)
         self._collapse_timer.setSingleShot(True)
@@ -288,15 +295,35 @@ class NotchWindow(QWidget):
         self._toast_clear_timer.setSingleShot(True)
         self._toast_clear_timer.timeout.connect(self._clear_toast_banner)
 
+    def _on_tint_step(self, val) -> None:
+        self._bg_tint_strength = float(val)
+        self.update()
+
+    def _update_tint_target(self) -> None:
+        want = (
+            1.0
+            if (
+                self._mode == self.MODE_EXPANDED
+                and self._current_tab == self.TAB_MEDIA
+                and self._media.active
+                and self._media_art_pix is not None
+            )
+            else 0.0
+        )
+        self._tint_anim.stop()
+        self._tint_anim.setStartValue(self._bg_tint_strength)
+        self._tint_anim.setEndValue(want)
+        self._tint_anim.start()
+
     def paintEvent(self, event) -> None:
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
 
         rect = self.rect().adjusted(2, 2, -2, -2)
         radius = (
-            min(rect.height() / 2.0, 18.0)
+            min(rect.height() / 2.0, 15.0)
             if self._mode != self.MODE_EXPANDED
-            else 22.0
+            else 20.0
         )
 
         path = QPainterPath()
@@ -309,9 +336,20 @@ class NotchWindow(QWidget):
             radius,
         )
 
-        grad = QLinearGradient(0, rect.top(), 0, rect.bottom())
         r1, g1, b1, a1 = self._theme.bg_rgba
         r2, g2, b2, a2 = self._theme.bg_secondary_rgba
+
+        if self._bg_tint_strength > 0.01 and not self._theme.is_light:
+            t = self._bg_tint_strength
+            ar, ag, ab = self._media_accent.red(), self._media_accent.green(), self._media_accent.blue()
+            r1 = int(r1 * (1 - 0.36 * t) + ar * 0.36 * t)
+            g1 = int(g1 * (1 - 0.36 * t) + ag * 0.36 * t)
+            b1 = int(b1 * (1 - 0.36 * t) + ab * 0.36 * t)
+            r2 = int(r2 * (1 - 0.52 * t) + ar * 0.25 * t)
+            g2 = int(g2 * (1 - 0.52 * t) + ag * 0.25 * t)
+            b2 = int(b2 * (1 - 0.52 * t) + ab * 0.25 * t)
+
+        grad = QLinearGradient(0, rect.top(), 0, rect.bottom())
         grad.setColorAt(0.0, QColor(r1, g1, b1, a1))
         grad.setColorAt(1.0, QColor(r2, g2, b2, a2))
 
@@ -325,7 +363,7 @@ class NotchWindow(QWidget):
         p.drawPath(path)
 
         if not self._theme.is_light:
-            p.setPen(QPen(QColor(255, 255, 255, 22), 1.0))
+            p.setPen(QPen(QColor(255, 255, 255, 18), 1.0))
             p.drawLine(
                 int(rect.left() + radius),
                 rect.top() + 1,
@@ -338,45 +376,42 @@ class NotchWindow(QWidget):
 
     def _build_ui(self) -> None:
         self._root = QVBoxLayout(self)
-        self._root.setContentsMargins(10, 4, 10, 6)
+        self._root.setContentsMargins(8, 3, 8, 5)
         self._root.setSpacing(0)
 
-        # 1. Compact Pill Widget
-        # Idle -> ONLY Cat + Time (+ optional tiny dot if mic muted/in-use)
-        # Media -> Album art + Track Title · Artist + Spectrum
-        # Recording -> Red REC dot + Timer
+        # 1. Compact Pill Widget (Idle -> ONLY Cat + Time)
         self._compact_w = QWidget()
         c_lay = QHBoxLayout(self._compact_w)
-        c_lay.setContentsMargins(8, 0, 8, 0)
-        c_lay.setSpacing(8)
+        c_lay.setContentsMargins(6, 0, 6, 0)
+        c_lay.setSpacing(6)
 
         self._pill_dot = QLabel()
-        self._pill_dot.setFixedSize(7, 7)
+        self._pill_dot.setFixedSize(6, 6)
         self._pill_dot.setVisible(False)
         c_lay.addWidget(self._pill_dot)
 
-        self._pill_pet = PixelPetWidget(self.cfg.pet, px_size=20)
+        self._pill_pet = PixelPetWidget(self.cfg.pet, px_size=18)
         c_lay.addWidget(self._pill_pet)
 
         self._pill_art = QLabel()
-        self._pill_art.setFixedSize(20, 20)
+        self._pill_art.setFixedSize(18, 18)
         self._pill_art.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._pill_art.setVisible(False)
         c_lay.addWidget(self._pill_art)
 
         self._pill_title = QLabel("12:00")
         self._pill_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._pill_title.setStyleSheet("font-weight: 600; font-size: 12px;")
+        self._pill_title.setStyleSheet("font-weight: 600; font-size: 11px;")
         c_lay.addWidget(self._pill_title, 1)
 
         self._pill_rec_lbl = QLabel("")
         self._pill_rec_lbl.setVisible(False)
         self._pill_rec_lbl.setStyleSheet(
-            "font-size: 11px; font-weight: 700; color: #FFFFFF; background: #E11D48; padding: 1px 7px; border-radius: 7px;"
+            "font-size: 10px; font-weight: 700; color: #FFFFFF; background: #E11D48; padding: 1px 6px; border-radius: 6px;"
         )
         c_lay.addWidget(self._pill_rec_lbl)
 
-        self._pill_spec = SpectrumWidget(num_bars=6, compact=True)
+        self._pill_spec = SpectrumWidget(num_bars=5, compact=True)
         self._pill_spec.setVisible(False)
         c_lay.addWidget(self._pill_spec)
 
@@ -386,17 +421,17 @@ class NotchWindow(QWidget):
         self._slim_w = QWidget()
         self._slim_w.setVisible(False)
         s_lay = QHBoxLayout(self._slim_w)
-        s_lay.setContentsMargins(10, 0, 10, 0)
-        s_lay.setSpacing(12)
+        s_lay.setContentsMargins(8, 0, 8, 0)
+        s_lay.setSpacing(10)
 
         self._slim_cpu = QLabel("CPU 0%")
         self._slim_ram = QLabel("RAM 0%")
         self._slim_net = QLabel("↓ 0 KB/s")
         self._slim_media = QLabel("")
-        self._slim_media.setMaximumWidth(120)
+        self._slim_media.setMaximumWidth(100)
         self._slim_clock = QLabel("12:00")
         for lbl in (self._slim_cpu, self._slim_ram, self._slim_net, self._slim_clock):
-            lbl.setStyleSheet("font-size: 11px; font-weight: 600;")
+            lbl.setStyleSheet("font-size: 10px; font-weight: 600;")
         self._slim_media.setObjectName("muted")
         s_lay.addWidget(self._slim_cpu)
         s_lay.addWidget(self._slim_ram)
@@ -410,33 +445,34 @@ class NotchWindow(QWidget):
         self._exp_w = QWidget()
         self._exp_w.setVisible(False)
         e_lay = QVBoxLayout(self._exp_w)
-        e_lay.setContentsMargins(4, 3, 4, 4)
-        e_lay.setSpacing(6)
+        e_lay.setContentsMargins(3, 2, 3, 3)
+        e_lay.setSpacing(5)
 
         # Clean Icon Navigation Header
         nav = QHBoxLayout()
-        nav.setContentsMargins(4, 0, 4, 0)
-        nav.setSpacing(2)
+        nav.setContentsMargins(3, 0, 3, 0)
+        nav.setSpacing(1)
 
         self._hdr_dot = QLabel()
-        self._hdr_dot.setFixedSize(7, 7)
-        self._hdr_dot.setStyleSheet("border-radius: 3.5px; background: #F59E0B;")
+        self._hdr_dot.setFixedSize(6, 6)
+        self._hdr_dot.setStyleSheet("border-radius: 3px; background: #F59E0B;")
         nav.addWidget(self._hdr_dot)
-        nav.addSpacing(4)
-        self._hdr_pet = PixelPetWidget(self.cfg.pet, px_size=18)
+        nav.addSpacing(3)
+        self._hdr_pet = PixelPetWidget(self.cfg.pet, px_size=15)
         nav.addWidget(self._hdr_pet)
 
         nav.addStretch()
 
         tab_specs = [
-            ("media", "Now Playing & Lyrics"),
+            ("media", "Now Playing"),
             ("bell", "Notifications"),
             ("shelf", "File Shelf & Phone QR"),
-            ("clipboard", "Clipboard History"),
-            ("widgets", "Widgets Dashboard"),
+            ("clipboard", "Clipboard"),
+            ("widgets", "Widgets"),
             ("controls", "Quick Controls"),
-            ("capture", "Screenshot, Snip & Record"),
-            ("test", "Test Mic, Audio, Camera & Active Apps"),
+            ("capture", "Capture & Record"),
+            ("test", "Mic, Audio & Camera Test"),
+            ("ai", "AI Usage (Claude / Codex / Gemini)"),
         ]
         self._nav_btns: List[_NavIconButton] = []
         for idx, (kind, tip) in enumerate(tab_specs):
@@ -446,8 +482,8 @@ class NotchWindow(QWidget):
             self._nav_btns.append(b)
 
         sep = QFrame()
-        sep.setFixedSize(1, 14)
-        sep.setStyleSheet("background: rgba(148, 163, 184, 0.3); margin: 0 3px;")
+        sep.setFixedSize(1, 12)
+        sep.setStyleSheet("background: rgba(148, 163, 184, 0.28); margin: 0 2px;")
         nav.addWidget(sep)
 
         b_set = _NavIconButton("settings", "Settings")
@@ -458,24 +494,24 @@ class NotchWindow(QWidget):
         nav.addStretch()
 
         self._btn_pin = QPushButton("Pin")
-        self._btn_pin.setFixedHeight(22)
-        self._btn_pin.setStyleSheet("font-size: 10px; padding: 2px 7px; border-radius: 7px;")
+        self._btn_pin.setFixedHeight(20)
+        self._btn_pin.setStyleSheet("font-size: 9px; padding: 1px 6px; border-radius: 6px;")
         self._btn_pin.setCursor(Qt.CursorShape.PointingHandCursor)
         self._btn_pin.clicked.connect(self._toggle_pin)
         nav.addWidget(self._btn_pin)
 
         e_lay.addLayout(nav)
 
-        # Floating Toast Banner inside expanded header (auto-hides)
+        # Compact Toast Banner
         self._toast_banner = QFrame()
         self._toast_banner.setVisible(False)
         self._toast_banner.setStyleSheet(
-            "background: rgba(255,255,255,0.08); border: 1px solid rgba(255,255,255,0.12); border-radius: 10px;"
+            "background: rgba(255,255,255,0.08); border: 1px solid rgba(255,255,255,0.12); border-radius: 9px;"
         )
         tb_lay = QHBoxLayout(self._toast_banner)
-        tb_lay.setContentsMargins(10, 4, 10, 4)
+        tb_lay.setContentsMargins(8, 3, 8, 3)
         self._toast_lbl = QLabel("")
-        self._toast_lbl.setStyleSheet("font-size: 11px; font-weight: 600;")
+        self._toast_lbl.setStyleSheet("font-size: 10px; font-weight: 600;")
         tb_lay.addWidget(self._toast_lbl)
         e_lay.addWidget(self._toast_banner)
 
@@ -489,119 +525,132 @@ class NotchWindow(QWidget):
         self._stack.addWidget(self._build_controls_tab())    # 5
         self._stack.addWidget(self._build_capture_tab())     # 6
         self._stack.addWidget(self._build_test_tab())        # 7
-        self._stack.addWidget(self._build_settings_tab())    # 8
+        self._stack.addWidget(self._build_ai_tab())          # 8
+        self._stack.addWidget(self._build_settings_tab())    # 9
         e_lay.addWidget(self._stack, 1)
 
         self._root.addWidget(self._exp_w)
 
-    # ---------------- Tab 0: Media ----------------
+    # ---------------- Tab 0: Album-Adaptive Media Player (Image 2 Style) ----------------
 
     def _build_media_tab(self) -> QWidget:
         w = QWidget()
         lay = QVBoxLayout(w)
-        lay.setContentsMargins(2, 2, 2, 2)
+        lay.setContentsMargins(6, 4, 6, 4)
         lay.setSpacing(8)
 
-        card = QFrame()
-        card.setObjectName("card")
-        cl = QHBoxLayout(card)
-        cl.setContentsMargins(12, 10, 12, 10)
-        cl.setSpacing(12)
+        # Top row: Art (+ source badge) | Title & Artist | Prev/Play/Next
+        top = QHBoxLayout()
+        top.setSpacing(10)
 
-        self._m_art = QLabel("♪")
-        self._m_art.setFixedSize(68, 68)
+        art_wrap = QWidget()
+        art_wrap.setFixedSize(62, 62)
+        self._m_art = QLabel("♪", art_wrap)
+        self._m_art.setGeometry(0, 0, 58, 58)
         self._m_art.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._m_art.setStyleSheet(
-            "background: rgba(129,140,248,0.18); border-radius: 14px; font-size: 28px;"
+            "background: rgba(255,255,255,0.10); border-radius: 12px; font-size: 24px;"
         )
-        cl.addWidget(self._m_art)
+        self._m_app_badge = QLabel("♪", art_wrap)
+        self._m_app_badge.setGeometry(40, 40, 20, 20)
+        self._m_app_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._m_app_badge.setStyleSheet(
+            "background: #111318; color: #FFFFFF; border: 1px solid rgba(255,255,255,0.22); "
+            "border-radius: 6px; font-size: 9px; font-weight: 800;"
+        )
+        top.addWidget(art_wrap)
 
         meta = QVBoxLayout()
-        meta.setSpacing(3)
-        top_row = QHBoxLayout()
+        meta.setSpacing(2)
+        meta.setAlignment(Qt.AlignmentFlag.AlignVCenter)
         self._m_title = QLabel("Nothing Playing")
-        self._m_title.setObjectName("title")
-        self._m_app = QLabel("Idle")
-        self._m_app.setObjectName("muted")
-        self._m_app.setStyleSheet("font-size: 10px; font-weight: 700;")
-        top_row.addWidget(self._m_title, 1)
-        top_row.addWidget(self._m_app)
-        meta.addLayout(top_row)
-
-        self._m_artist = QLabel("Play music in Spotify, Chrome, Edge, or VLC")
+        self._m_title.setStyleSheet("font-size: 13px; font-weight: 700;")
+        self._m_artist = QLabel("Play music in Spotify or browser")
         self._m_artist.setObjectName("muted")
+        self._m_artist.setStyleSheet("font-size: 11px;")
+        meta.addWidget(self._m_title)
         meta.addWidget(self._m_artist)
+        top.addLayout(meta, 1)
 
-        self._m_seek = SeekBar()
-        self._m_seek.seek_requested.connect(self._media_svc.seek)
-        meta.addWidget(self._m_seek)
-
-        time_row = QHBoxLayout()
-        self._m_pos = QLabel("00:00")
-        self._m_pos.setObjectName("muted")
-        self._m_pos.setStyleSheet("font-size: 10px;")
-        self._m_dur = QLabel("00:00")
-        self._m_dur.setObjectName("muted")
-        self._m_dur.setStyleSheet("font-size: 10px;")
-        time_row.addWidget(self._m_pos)
-        time_row.addStretch()
-        time_row.addWidget(self._m_dur)
-        meta.addLayout(time_row)
-
-        cl.addLayout(meta, 1)
-        lay.addWidget(card)
-
-        ctrl_row = QHBoxLayout()
-        ctrl_row.setSpacing(8)
+        ctrls = QHBoxLayout()
+        ctrls.setSpacing(4)
         self._btn_prev = QPushButton("⏮")
-        self._btn_play = QPushButton("▶  Play")
-        self._btn_play.setObjectName("accent")
+        self._btn_play = QPushButton("⏸")
         self._btn_next = QPushButton("⏭")
         for b in (self._btn_prev, self._btn_play, self._btn_next):
-            b.setFixedHeight(32)
+            b.setFixedSize(28, 28)
             b.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._btn_prev.setFixedWidth(42)
-        self._btn_next.setFixedWidth(42)
-        self._btn_play.setMinimumWidth(92)
+            b.setStyleSheet(
+                "background: transparent; border: none; border-radius: 14px; font-size: 15px; font-weight: 700;"
+            )
+        self._btn_play.setStyleSheet(
+            "background: rgba(255,255,255,0.14); border: none; border-radius: 14px; font-size: 15px; font-weight: 700;"
+        )
         self._btn_prev.clicked.connect(self._media_svc.prev_track)
         self._btn_play.clicked.connect(self._media_svc.play_pause)
         self._btn_next.clicked.connect(self._media_svc.next_track)
-        ctrl_row.addWidget(self._btn_prev)
-        ctrl_row.addWidget(self._btn_play)
-        ctrl_row.addWidget(self._btn_next)
+        ctrls.addWidget(self._btn_prev)
+        ctrls.addWidget(self._btn_play)
+        ctrls.addWidget(self._btn_next)
+        top.addLayout(ctrls)
+        lay.addLayout(top)
 
-        self._m_spec = SpectrumWidget(num_bars=12, compact=False)
-        ctrl_row.addWidget(self._m_spec, 1)
-        lay.addLayout(ctrl_row)
+        # Wavy Seekbar
+        self._m_seek = WavySeekBar()
+        self._m_seek.seek_requested.connect(self._media_svc.seek)
+        lay.addWidget(self._m_seek)
 
-        lyr_card = QFrame()
-        lyr_card.setObjectName("card")
-        ll = QVBoxLayout(lyr_card)
-        ll.setContentsMargins(10, 7, 10, 7)
-        self._m_lyric = QLabel("Synced lyrics appear here while music plays.")
-        self._m_lyric.setObjectName("muted")
-        self._m_lyric.setWordWrap(True)
-        self._m_lyric.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        ll.addWidget(self._m_lyric)
-        lay.addWidget(lyr_card, 1)
+        # Bottom row: Elapsed | Inline Volume | Remaining
+        bot = QHBoxLayout()
+        bot.setSpacing(8)
+        self._m_pos = QLabel("0:00")
+        self._m_pos.setObjectName("muted")
+        self._m_pos.setStyleSheet("font-size: 10px; font-weight: 600;")
+
+        vol_icon = QLabel("🔊")
+        vol_icon.setObjectName("muted")
+        vol_icon.setStyleSheet("font-size: 11px;")
+        self._m_vol_slider = QSlider(Qt.Orientation.Horizontal)
+        self._m_vol_slider.setRange(0, 100)
+        self._m_vol_slider.setFixedWidth(100)
+        self._m_vol_slider.valueChanged.connect(self._sys_mon.set_master_volume)
+
+        self._m_dur = QLabel("-0:00")
+        self._m_dur.setObjectName("muted")
+        self._m_dur.setStyleSheet("font-size: 10px; font-weight: 600;")
+
+        bot.addWidget(self._m_pos)
+        bot.addStretch()
+        bot.addWidget(vol_icon)
+        bot.addWidget(self._m_vol_slider)
+        bot.addStretch()
+        bot.addWidget(self._m_dur)
+        lay.addLayout(bot)
+
+        # Subtle compact spectrum strip at very bottom
+        self._m_spec = SpectrumWidget(num_bars=10, compact=False)
+        self._m_spec.setFixedHeight(16)
+        lay.addWidget(self._m_spec)
         return w
 
-    # ---------------- Tab 1: Notifications ----------------
+    # ---------------- Tab 1: Notifications (Image 3 Style) ----------------
 
     def _build_notif_tab(self) -> QWidget:
         w = QWidget()
         lay = QVBoxLayout(w)
-        lay.setContentsMargins(2, 2, 2, 2)
-        lay.setSpacing(6)
+        lay.setContentsMargins(2, 1, 2, 1)
+        lay.setSpacing(5)
 
         bar = QHBoxLayout()
         lbl = QLabel("Notifications")
-        lbl.setObjectName("title")
+        lbl.setStyleSheet("font-size: 12px; font-weight: 700;")
         self._btn_dnd = QPushButton("DND: Off")
-        self._btn_dnd.setFixedHeight(24)
+        self._btn_dnd.setFixedHeight(22)
+        self._btn_dnd.setStyleSheet("font-size: 10px; padding: 2px 8px;")
         self._btn_dnd.clicked.connect(self._toggle_dnd)
-        btn_clr = QPushButton("Clear All")
-        btn_clr.setFixedHeight(24)
+        btn_clr = QPushButton("Clear")
+        btn_clr.setFixedHeight(22)
+        btn_clr.setStyleSheet("font-size: 10px; padding: 2px 8px;")
         btn_clr.clicked.connect(self._notifs.clear_all)
         bar.addWidget(lbl)
         bar.addStretch()
@@ -613,8 +662,8 @@ class NotchWindow(QWidget):
         scroll.setWidgetResizable(True)
         self._notif_host = QWidget()
         self._notif_lay = QVBoxLayout(self._notif_host)
-        self._notif_lay.setContentsMargins(0, 0, 4, 0)
-        self._notif_lay.setSpacing(6)
+        self._notif_lay.setContentsMargins(0, 0, 3, 0)
+        self._notif_lay.setSpacing(5)
         self._notif_lay.addStretch()
         scroll.setWidget(self._notif_host)
         lay.addWidget(scroll, 1)
@@ -627,20 +676,20 @@ class NotchWindow(QWidget):
     def _build_shelf_tab(self) -> QWidget:
         w = QWidget()
         lay = QVBoxLayout(w)
-        lay.setContentsMargins(2, 2, 2, 2)
-        lay.setSpacing(6)
+        lay.setContentsMargins(2, 1, 2, 1)
+        lay.setSpacing(5)
 
         top = QHBoxLayout()
-        top.setSpacing(6)
-        btn_add = QPushButton("+ Add Files")
-        btn_add.setFixedHeight(26)
+        top.setSpacing(5)
+        btn_add = QPushButton("+ Add")
+        btn_add.setFixedHeight(22)
         btn_add.clicked.connect(self._pick_shelf_files)
         btn_clear = QPushButton("Clear")
-        btn_clear.setFixedHeight(26)
+        btn_clear.setFixedHeight(22)
         btn_clear.clicked.connect(self._clear_shelf)
-        self._btn_qr = QPushButton("Phone Transfer (QR)")
+        self._btn_qr = QPushButton("Phone QR")
         self._btn_qr.setObjectName("accent")
-        self._btn_qr.setFixedHeight(26)
+        self._btn_qr.setFixedHeight(22)
         self._btn_qr.clicked.connect(self._toggle_wifi_qr)
         top.addWidget(btn_add)
         top.addWidget(btn_clear)
@@ -654,8 +703,8 @@ class NotchWindow(QWidget):
         scroll.setWidgetResizable(True)
         self._shelf_list_host = QWidget()
         self._shelf_list_lay = QVBoxLayout(self._shelf_list_host)
-        self._shelf_list_lay.setContentsMargins(0, 0, 4, 0)
-        self._shelf_list_lay.setSpacing(5)
+        self._shelf_list_lay.setContentsMargins(0, 0, 3, 0)
+        self._shelf_list_lay.setSpacing(4)
         self._shelf_list_lay.addStretch()
         scroll.setWidget(self._shelf_list_host)
         self._shelf_stack.addWidget(scroll)
@@ -663,28 +712,28 @@ class NotchWindow(QWidget):
         qr_card = QFrame()
         qr_card.setObjectName("card")
         ql = QHBoxLayout(qr_card)
-        ql.setContentsMargins(12, 10, 12, 10)
-        ql.setSpacing(12)
+        ql.setContentsMargins(10, 8, 10, 8)
+        ql.setSpacing(10)
 
         self._qr_img = QLabel()
-        self._qr_img.setFixedSize(148, 148)
+        self._qr_img.setFixedSize(124, 124)
         self._qr_img.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._qr_img.setStyleSheet("background: #FFFFFF; border-radius: 10px; padding: 4px;")
+        self._qr_img.setStyleSheet("background: #FFFFFF; border-radius: 8px; padding: 3px;")
         ql.addWidget(self._qr_img)
 
         qinfo = QVBoxLayout()
-        qinfo.setSpacing(6)
-        qtitle = QLabel("Phone <-> PC Wi-Fi Transfer")
+        qinfo.setSpacing(4)
+        qtitle = QLabel("Phone Wi-Fi Transfer")
         qtitle.setObjectName("title")
-        qdesc = QLabel(
-            "Scan with your phone camera (same Wi-Fi) to download Shelf files or upload photos straight to your PC."
-        )
+        qdesc = QLabel("Scan on same Wi-Fi to send/receive files.")
         qdesc.setObjectName("muted")
         qdesc.setWordWrap(True)
+        qdesc.setStyleSheet("font-size: 11px;")
         self._qr_url_lbl = QLabel("")
         self._qr_url_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        self._qr_url_lbl.setStyleSheet("font-size: 11px;")
-        btn_back = QPushButton("Back to Files")
+        self._qr_url_lbl.setStyleSheet("font-size: 10px;")
+        btn_back = QPushButton("Back")
+        btn_back.setFixedHeight(22)
         btn_back.clicked.connect(lambda: self._shelf_stack.setCurrentIndex(0))
         qinfo.addWidget(qtitle)
         qinfo.addWidget(qdesc)
@@ -703,16 +752,17 @@ class NotchWindow(QWidget):
     def _build_clipboard_tab(self) -> QWidget:
         w = QWidget()
         lay = QVBoxLayout(w)
-        lay.setContentsMargins(2, 2, 2, 2)
-        lay.setSpacing(6)
+        lay.setContentsMargins(2, 1, 2, 1)
+        lay.setSpacing(5)
 
         top = QHBoxLayout()
-        top.setSpacing(6)
+        top.setSpacing(5)
         self._clip_search = QLineEdit()
-        self._clip_search.setPlaceholderText("Search clipboard history...")
+        self._clip_search.setFixedHeight(24)
+        self._clip_search.setPlaceholderText("Search clipboard...")
         self._clip_search.textChanged.connect(lambda _: self._refresh_clipboard_ui())
         btn_clr = QPushButton("Clear")
-        btn_clr.setFixedHeight(26)
+        btn_clr.setFixedHeight(24)
         btn_clr.clicked.connect(self._clear_clipboard_history)
         top.addWidget(self._clip_search, 1)
         top.addWidget(btn_clr)
@@ -722,62 +772,60 @@ class NotchWindow(QWidget):
         scroll.setWidgetResizable(True)
         self._clip_host = QWidget()
         self._clip_lay = QVBoxLayout(self._clip_host)
-        self._clip_lay.setContentsMargins(0, 0, 4, 0)
-        self._clip_lay.setSpacing(5)
+        self._clip_lay.setContentsMargins(0, 0, 3, 0)
+        self._clip_lay.setSpacing(4)
         self._clip_lay.addStretch()
         scroll.setWidget(self._clip_host)
         lay.addWidget(scroll, 1)
         self._refresh_clipboard_ui()
         return w
 
-    # ---------------- Tab 4: Widgets Dashboard (Bento 2x2) ----------------
+    # ---------------- Tab 4: Widgets Dashboard (Compact Bento 2x2) ----------------
 
     def _build_widgets_tab(self) -> QWidget:
         w = QWidget()
         grid = QGridLayout(w)
-        grid.setContentsMargins(2, 2, 2, 2)
-        grid.setSpacing(8)
+        grid.setContentsMargins(2, 1, 2, 1)
+        grid.setSpacing(6)
 
-        # Top-Left: Calendar Card
         self._cal_card = CalendarCard()
         grid.addWidget(self._cal_card, 0, 0)
 
-        # Top-Right: Focus Timer Ring Card
         tcard = QFrame()
         tcard.setObjectName("card")
         tl = QHBoxLayout(tcard)
-        tl.setContentsMargins(11, 9, 11, 9)
-        tl.setSpacing(10)
+        tl.setContentsMargins(9, 6, 9, 6)
+        tl.setSpacing(8)
 
         self._timer_ring = CircularTimerRing()
         tl.addWidget(self._timer_ring)
 
         tr = QVBoxLayout()
-        tr.setSpacing(4)
+        tr.setSpacing(2)
         lbl_ft = QLabel("Focus timer")
-        lbl_ft.setObjectName("title")
-        self._lbl_ft_sub = QLabel("25 min session")
+        lbl_ft.setStyleSheet("font-size: 11px; font-weight: 700;")
+        self._lbl_ft_sub = QLabel("25 min")
         self._lbl_ft_sub.setObjectName("muted")
-        self._lbl_ft_sub.setStyleSheet("font-size: 11px;")
+        self._lbl_ft_sub.setStyleSheet("font-size: 10px;")
 
         tbtns = QHBoxLayout()
-        tbtns.setSpacing(5)
+        tbtns.setSpacing(4)
         self._btn_timer_play = QPushButton("▶")
-        self._btn_timer_play.setFixedSize(28, 28)
+        self._btn_timer_play.setFixedSize(22, 22)
         self._btn_timer_play.setStyleSheet(
-            "background: #F8FAFC; color: #0F172A; border-radius: 14px; font-weight: 700; padding: 0;"
+            "background: #F8FAFC; color: #0F172A; border-radius: 11px; font-weight: 700; font-size: 10px; padding: 0;"
         )
         self._btn_timer_play.setCursor(Qt.CursorShape.PointingHandCursor)
         self._btn_timer_play.clicked.connect(self._toggle_focus_timer)
 
         btn_minus = QPushButton("−")
-        btn_minus.setFixedSize(26, 26)
-        btn_minus.setStyleSheet("border-radius: 13px; padding: 0;")
+        btn_minus.setFixedSize(22, 22)
+        btn_minus.setStyleSheet("border-radius: 11px; padding: 0; font-size: 11px;")
         btn_minus.clicked.connect(lambda: self._adjust_focus_minutes(-5))
 
         btn_plus = QPushButton("+")
-        btn_plus.setFixedSize(26, 26)
-        btn_plus.setStyleSheet("border-radius: 13px; padding: 0;")
+        btn_plus.setFixedSize(22, 22)
+        btn_plus.setStyleSheet("border-radius: 11px; padding: 0; font-size: 11px;")
         btn_plus.clicked.connect(lambda: self._adjust_focus_minutes(5))
 
         tbtns.addWidget(self._btn_timer_play)
@@ -791,18 +839,17 @@ class NotchWindow(QWidget):
         tl.addLayout(tr, 1)
         grid.addWidget(tcard, 0, 1)
 
-        # Bottom-Left: Weather Card
         wcard = QFrame()
         wcard.setObjectName("card")
         wl = QVBoxLayout(wcard)
-        wl.setContentsMargins(12, 9, 12, 9)
-        wl.setSpacing(6)
+        wl.setContentsMargins(10, 6, 10, 6)
+        wl.setSpacing(4)
 
         wtop = QHBoxLayout()
         self._w_temp_lbl = QLabel("--°")
-        self._w_temp_lbl.setStyleSheet("font-size: 28px; font-weight: 700;")
+        self._w_temp_lbl.setStyleSheet("font-size: 22px; font-weight: 700;")
         self._w_glyph = QLabel("☀")
-        self._w_glyph.setStyleSheet("font-size: 22px;")
+        self._w_glyph.setStyleSheet("font-size: 18px;")
         wtop.addWidget(self._w_temp_lbl)
         wtop.addStretch()
         wtop.addWidget(self._w_glyph)
@@ -813,25 +860,24 @@ class NotchWindow(QWidget):
         line.setStyleSheet("background: rgba(148, 163, 184, 0.22);")
         wl.addWidget(line)
 
-        self._w_desc_lbl = QLabel("Fetching local weather...")
+        self._w_desc_lbl = QLabel("Fetching weather...")
         self._w_desc_lbl.setObjectName("muted")
-        self._w_desc_lbl.setStyleSheet("font-size: 11px;")
+        self._w_desc_lbl.setStyleSheet("font-size: 10px;")
         wl.addWidget(self._w_desc_lbl)
         grid.addWidget(wcard, 1, 0)
 
-        # Bottom-Right: System Telemetry Lines Card
         scard = QFrame()
         scard.setObjectName("card")
         sl = QVBoxLayout(scard)
-        sl.setContentsMargins(12, 8, 12, 8)
-        sl.setSpacing(3)
+        sl.setContentsMargins(9, 6, 9, 6)
+        sl.setSpacing(2)
 
         self._line_cpu = ThinMetricLine("CPU", "#F8FAFC")
         self._line_dsk = ThinMetricLine("DISK", "#C084FC")
         self._line_ram = ThinMetricLine("RAM", "#F59E0B")
-        self._lbl_net_row = QLabel("↓ 0 KB/s    ↑ 0 KB/s")
+        self._lbl_net_row = QLabel("↓ 0 KB/s   ↑ 0 KB/s")
         self._lbl_net_row.setObjectName("muted")
-        self._lbl_net_row.setStyleSheet("font-size: 11px; font-weight: 600;")
+        self._lbl_net_row.setStyleSheet("font-size: 10px; font-weight: 600;")
 
         sl.addWidget(self._line_cpu)
         sl.addWidget(self._line_dsk)
@@ -845,18 +891,17 @@ class NotchWindow(QWidget):
         grid.setColumnStretch(1, 1)
         return w
 
-    # ---------------- Tab 5: Quick Controls (Screenshot 1 Bento) ----------------
+    # ---------------- Tab 5: Quick Controls (Compact Bento) ----------------
 
     def _build_controls_tab(self) -> QWidget:
         w = QWidget()
         lay = QVBoxLayout(w)
-        lay.setContentsMargins(2, 2, 2, 2)
-        lay.setSpacing(8)
+        lay.setContentsMargins(2, 1, 2, 1)
+        lay.setSpacing(6)
 
         top = QHBoxLayout()
-        top.setSpacing(8)
+        top.setSpacing(6)
 
-        # Left: Two tall vertical capsules (Brightness & Volume)
         self._cap_bright = VerticalCapsuleSlider("☀", 75)
         self._cap_bright.value_changed.connect(self._on_brightness_changed)
         self._cap_vol = VerticalCapsuleSlider("🔊", 60)
@@ -864,16 +909,15 @@ class NotchWindow(QWidget):
         top.addWidget(self._cap_bright)
         top.addWidget(self._cap_vol)
 
-        # Right: 2x3 Quick Toggle Bento Grid
         tgrid = QGridLayout()
-        tgrid.setSpacing(7)
+        tgrid.setSpacing(5)
 
-        self._tile_mic = self._make_tile("Mic (PC-Wide)", "All Active", self.toggle_mic_mute)
+        self._tile_mic = self._make_tile("Mic (All)", "Active", self.toggle_mic_mute)
         self._tile_spk = self._make_tile("Sound", "On", self._toggle_spk_mute)
-        self._tile_dnd = self._make_tile("Focus / DND", "Off", self._toggle_dnd)
-        self._tile_slim = self._make_tile("Gaming Strip", "Off", self.toggle_slim_mode)
+        self._tile_dnd = self._make_tile("Focus", "Off", self._toggle_dnd)
+        self._tile_slim = self._make_tile("Slim HUD", "Off", self.toggle_slim_mode)
         self._tile_theme = self._make_tile("Theme", self._theme.name, self._cycle_theme)
-        self._tile_mic_apps = self._make_tile("Mic Monitor", "0 apps", lambda: self._switch_tab(self.TAB_TEST))
+        self._tile_mic_apps = self._make_tile("Mic Apps", "0 active", lambda: self._switch_tab(self.TAB_TEST))
 
         tgrid.addWidget(self._tile_mic, 0, 0)
         tgrid.addWidget(self._tile_spk, 0, 1)
@@ -885,17 +929,16 @@ class NotchWindow(QWidget):
         top.addLayout(tgrid, 1)
         lay.addLayout(top, 1)
 
-        # Bottom: Power Mode Segmented Pill (Battery | Balanced | Performance)
         pbar = QFrame()
         pbar.setObjectName("card")
-        pbar.setFixedHeight(36)
+        pbar.setFixedHeight(30)
         pl = QHBoxLayout(pbar)
-        pl.setContentsMargins(4, 4, 4, 4)
-        pl.setSpacing(4)
+        pl.setContentsMargins(3, 3, 3, 3)
+        pl.setSpacing(3)
         self._pwr_btns: dict[str, QPushButton] = {}
         for key, label in (("battery", "Battery"), ("balanced", "Balanced"), ("performance", "Performance")):
             b = QPushButton(label)
-            b.setFixedHeight(28)
+            b.setFixedHeight(24)
             b.setCursor(Qt.CursorShape.PointingHandCursor)
             b.clicked.connect(lambda _=False, m=key: self._on_power_mode_clicked(m))
             pl.addWidget(b, 1)
@@ -907,42 +950,43 @@ class NotchWindow(QWidget):
     def _make_tile(self, title: str, sub: str, on_click) -> QPushButton:
         b = QPushButton(f"{title}\n{sub}")
         b.setObjectName("tileBtn")
-        b.setFixedHeight(63)
+        b.setFixedHeight(51)
+        b.setStyleSheet("font-size: 10px; padding: 5px 8px;")
         b.setCursor(Qt.CursorShape.PointingHandCursor)
         b.clicked.connect(on_click)
         return b
 
-    # ---------------- Tab 6: Capture (Snip, Screenshot, Record, Color + Notes) ----------------
+    # ---------------- Tab 6: Capture ----------------
 
     def _build_capture_tab(self) -> QWidget:
         w = QWidget()
         lay = QVBoxLayout(w)
-        lay.setContentsMargins(2, 2, 2, 2)
-        lay.setSpacing(8)
+        lay.setContentsMargins(2, 1, 2, 1)
+        lay.setSpacing(6)
 
         row = QHBoxLayout()
-        row.setSpacing(7)
+        row.setSpacing(5)
 
-        b_snip = self._make_tile("✂  Snip Area", "Windows Snip", self._do_snip)
-        b_shot = self._make_tile("🖼  Screenshot", "Full + Copy", self._do_fullscreen_shot)
-        self._btn_rec_tile = self._make_tile("⏺  Record Screen", "MP4 (20 FPS)", self._do_toggle_record)
-        b_color = self._make_tile("🎨  Color Picker", "1.5s Grab Hex", self._do_color_pick)
+        b_snip = self._make_tile("✂ Snip", "Area Select", self._do_snip)
+        b_shot = self._make_tile("🖼 Shot", "Full + Copy", self._do_fullscreen_shot)
+        self._btn_rec_tile = self._make_tile("⏺ Record", "MP4 20fps", self._do_toggle_record)
+        b_color = self._make_tile("🎨 Color", "Grab #HEX", self._do_color_pick)
 
         for b in (b_snip, b_shot, self._btn_rec_tile, b_color):
-            b.setFixedHeight(60)
+            b.setFixedHeight(48)
             row.addWidget(b, 1)
         lay.addLayout(row)
 
         ncard = QFrame()
         ncard.setObjectName("card")
         nl = QVBoxLayout(ncard)
-        nl.setContentsMargins(10, 8, 10, 8)
-        nl.setSpacing(4)
+        nl.setContentsMargins(8, 6, 8, 6)
+        nl.setSpacing(3)
         nh = QLabel("Quick Scratchpad")
         nh.setObjectName("muted")
-        nh.setStyleSheet("font-size: 11px; font-weight: 700;")
+        nh.setStyleSheet("font-size: 10px; font-weight: 700;")
         self._notes_edit = QTextEdit()
-        self._notes_edit.setPlaceholderText("Jot down quick notes, links, or reminders...")
+        self._notes_edit.setPlaceholderText("Quick notes...")
         self._notes_edit.setPlainText(self.cfg.notes)
         self._notes_edit.textChanged.connect(self._on_notes_changed)
         nl.addWidget(nh)
@@ -950,98 +994,98 @@ class NotchWindow(QWidget):
         lay.addWidget(ncard, 1)
         return w
 
-    # ---------------- Tab 7: Device Test (Audio, Mic, Cam) + Apps Using Mic ----------------
+    # ---------------- Tab 7: Device Test + Apps Using Mic ----------------
 
     def _build_test_tab(self) -> QWidget:
         w = QWidget()
         root = QHBoxLayout(w)
-        root.setContentsMargins(2, 2, 2, 2)
-        root.setSpacing(8)
+        root.setContentsMargins(2, 1, 2, 1)
+        root.setSpacing(6)
 
-        # Left column: Audio + Mic + Camera tests
         left = QVBoxLayout()
-        left.setSpacing(6)
+        left.setSpacing(5)
 
-        # Speaker Test Card
         acard = QFrame()
         acard.setObjectName("card")
         al = QVBoxLayout(acard)
-        al.setContentsMargins(9, 7, 9, 7)
-        al.setSpacing(5)
+        al.setContentsMargins(8, 5, 8, 5)
+        al.setSpacing(4)
         ah = QHBoxLayout()
-        at = QLabel("Speaker & Mic Test")
-        at.setObjectName("title")
+        at = QLabel("Audio & Mic")
+        at.setStyleSheet("font-size: 11px; font-weight: 700;")
         self._test_status_lbl = QLabel("Ready")
         self._test_status_lbl.setObjectName("muted")
-        self._test_status_lbl.setStyleSheet("font-size: 10px;")
+        self._test_status_lbl.setStyleSheet("font-size: 9px;")
         ah.addWidget(at)
         ah.addStretch()
         ah.addWidget(self._test_status_lbl)
         al.addLayout(ah)
 
         srow = QHBoxLayout()
-        srow.setSpacing(5)
-        for ch, lbl in (("left", "Test L"), ("right", "Test R"), ("stereo", "Stereo Chime")):
+        srow.setSpacing(4)
+        for ch, lbl in (("left", "L"), ("right", "R"), ("stereo", "Stereo")):
             b = QPushButton(lbl)
-            b.setFixedHeight(24)
+            b.setFixedHeight(21)
+            b.setStyleSheet("font-size: 10px; padding: 1px 6px;")
             b.clicked.connect(lambda _=False, c=ch: self._dev_test.play_speaker_test(c))
             srow.addWidget(b)
+        self._btn_test_mic_mute = QPushButton("Mute Mics")
+        self._btn_test_mic_mute.setFixedHeight(21)
+        self._btn_test_mic_mute.setStyleSheet("font-size: 10px; padding: 1px 6px;")
+        self._btn_test_mic_mute.clicked.connect(self.toggle_mic_mute)
+        srow.addWidget(self._btn_test_mic_mute, 1)
         al.addLayout(srow)
 
-        # Mic selector + live VU + 3s Echo + PC-Wide Mute
         mrow = QHBoxLayout()
-        mrow.setSpacing(5)
+        mrow.setSpacing(4)
         self._cmb_mic_dev = QComboBox()
-        self._cmb_mic_dev.setFixedHeight(24)
+        self._cmb_mic_dev.setFixedHeight(21)
+        self._cmb_mic_dev.setStyleSheet("font-size: 10px;")
         self._cmb_mic_dev.currentIndexChanged.connect(self._on_mic_test_device_changed)
         self._btn_mic_echo = QPushButton("3s Echo")
-        self._btn_mic_echo.setFixedHeight(24)
+        self._btn_mic_echo.setFixedHeight(21)
         self._btn_mic_echo.setObjectName("accent")
+        self._btn_mic_echo.setStyleSheet("font-size: 10px; padding: 1px 6px;")
         self._btn_mic_echo.clicked.connect(self._on_mic_echo_clicked)
-        self._btn_test_mic_mute = QPushButton("Mute All Mics")
-        self._btn_test_mic_mute.setFixedHeight(24)
-        self._btn_test_mic_mute.clicked.connect(self.toggle_mic_mute)
         mrow.addWidget(self._cmb_mic_dev, 1)
         mrow.addWidget(self._btn_mic_echo)
-        mrow.addWidget(self._btn_test_mic_mute)
         al.addLayout(mrow)
 
         self._mic_vu = MicVuMeter()
         al.addWidget(self._mic_vu)
         left.addWidget(acard)
 
-        # Camera Preview Card
         ccard = QFrame()
         ccard.setObjectName("card")
         cl = QHBoxLayout(ccard)
-        cl.setContentsMargins(9, 7, 9, 7)
-        cl.setSpacing(8)
+        cl.setContentsMargins(8, 5, 8, 5)
+        cl.setSpacing(7)
 
-        self._cam_preview = QLabel("Camera Off")
-        self._cam_preview.setFixedSize(112, 72)
+        self._cam_preview = QLabel("Cam Off")
+        self._cam_preview.setFixedSize(88, 56)
         self._cam_preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._cam_preview.setStyleSheet(
-            "background: rgba(0,0,0,0.35); border-radius: 9px; font-size: 11px; color: #94A3B8;"
+            "background: rgba(0,0,0,0.45); border-radius: 7px; font-size: 10px; color: #94A3B8;"
         )
         cl.addWidget(self._cam_preview)
 
         cr = QVBoxLayout()
-        cr.setSpacing(4)
+        cr.setSpacing(3)
         self._cmb_cam_dev = QComboBox()
-        self._cmb_cam_dev.setFixedHeight(24)
-        self._cam_status_lbl = QLabel("Click Start to preview camera")
+        self._cmb_cam_dev.setFixedHeight(21)
+        self._cmb_cam_dev.setStyleSheet("font-size: 10px;")
+        self._cam_status_lbl = QLabel("Click Start Cam")
         self._cam_status_lbl.setObjectName("muted")
-        self._cam_status_lbl.setStyleSheet("font-size: 10px;")
-        self._cam_status_lbl.setWordWrap(True)
+        self._cam_status_lbl.setStyleSheet("font-size: 9px;")
 
         cbtns = QHBoxLayout()
-        cbtns.setSpacing(5)
+        cbtns.setSpacing(4)
         self._btn_cam_toggle = QPushButton("Start Cam")
-        self._btn_cam_toggle.setFixedHeight(24)
+        self._btn_cam_toggle.setFixedHeight(21)
+        self._btn_cam_toggle.setStyleSheet("font-size: 10px;")
         self._btn_cam_toggle.clicked.connect(self._toggle_camera_test)
         btn_cam_ref = QPushButton("↻")
-        btn_cam_ref.setFixedSize(26, 24)
-        btn_cam_ref.setToolTip("Refresh devices")
+        btn_cam_ref.setFixedSize(22, 21)
         btn_cam_ref.clicked.connect(self._refresh_test_devices)
         cbtns.addWidget(self._btn_cam_toggle, 1)
         cbtns.addWidget(btn_cam_ref)
@@ -1054,18 +1098,18 @@ class NotchWindow(QWidget):
 
         root.addLayout(left, 3)
 
-        # Right column: Apps Currently Using Mic Menu
+        # Right column: Apps Using Mic Menu
         rcard = QFrame()
         rcard.setObjectName("card")
         rl = QVBoxLayout(rcard)
-        rl.setContentsMargins(10, 8, 10, 8)
-        rl.setSpacing(6)
+        rl.setContentsMargins(8, 6, 8, 6)
+        rl.setSpacing(4)
 
         rh = QHBoxLayout()
         rt = QLabel("Apps Using Mic")
-        rt.setObjectName("title")
+        rt.setStyleSheet("font-size: 11px; font-weight: 700;")
         b_ref = QPushButton("↻")
-        b_ref.setFixedSize(24, 22)
+        b_ref.setFixedSize(21, 20)
         b_ref.clicked.connect(self._refresh_mic_apps_ui)
         rh.addWidget(rt, 1)
         rh.addWidget(b_ref)
@@ -1076,7 +1120,7 @@ class NotchWindow(QWidget):
         self._mic_apps_host = QWidget()
         self._mic_apps_lay = QVBoxLayout(self._mic_apps_host)
         self._mic_apps_lay.setContentsMargins(0, 0, 2, 0)
-        self._mic_apps_lay.setSpacing(4)
+        self._mic_apps_lay.setSpacing(3)
         self._mic_apps_lay.addStretch()
         scroll.setWidget(self._mic_apps_host)
         rl.addWidget(scroll, 1)
@@ -1086,7 +1130,102 @@ class NotchWindow(QWidget):
         self._refresh_mic_apps_ui()
         return w
 
-    # ---------------- Tab 8: Settings ----------------
+    # ---------------- Tab 8: AI Usage Panel (Claude / Codex / Gemini / Ollama) ----------------
+
+    def _build_ai_tab(self) -> QWidget:
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        lay.setContentsMargins(2, 1, 2, 1)
+        lay.setSpacing(5)
+
+        top = QHBoxLayout()
+        lbl = QLabel("AI Usage")
+        lbl.setStyleSheet("font-size: 12px; font-weight: 700;")
+        self._ai_updated_lbl = QLabel("Scanning...")
+        self._ai_updated_lbl.setObjectName("muted")
+        self._ai_updated_lbl.setStyleSheet("font-size: 10px;")
+        b_ref = QPushButton("↻ Refresh")
+        b_ref.setFixedHeight(21)
+        b_ref.setStyleSheet("font-size: 10px; padding: 1px 7px;")
+        b_ref.clicked.connect(self._ai_svc.refresh_async)
+        top.addWidget(lbl)
+        top.addWidget(self._ai_updated_lbl)
+        top.addStretch()
+        top.addWidget(b_ref)
+        lay.addLayout(top)
+
+        # Primary Card: Claude Usage
+        ccard = QFrame()
+        ccard.setObjectName("card")
+        cl = QVBoxLayout(ccard)
+        cl.setContentsMargins(10, 7, 10, 7)
+        cl.setSpacing(4)
+
+        ch = QHBoxLayout()
+        ct = QLabel("Claude")
+        ct.setStyleSheet("font-size: 12px; font-weight: 700; color: #F59E0B;")
+        self._ai_claude_model = QLabel("Local logs")
+        self._ai_claude_model.setObjectName("muted")
+        self._ai_claude_model.setStyleSheet("font-size: 10px;")
+        self._ai_claude_cost = QLabel("$0.00 est")
+        self._ai_claude_cost.setStyleSheet("font-size: 10px; font-weight: 700;")
+        ch.addWidget(ct)
+        ch.addWidget(self._ai_claude_model)
+        ch.addStretch()
+        ch.addWidget(self._ai_claude_cost)
+        cl.addLayout(ch)
+
+        self._ai_claude_line = ThinMetricLine("TODAY", "#F59E0B")
+        cl.addWidget(self._ai_claude_line)
+
+        self._ai_claude_sub = QLabel("0 tokens today · 0 tokens (7d) · 0 sessions")
+        self._ai_claude_sub.setObjectName("muted")
+        self._ai_claude_sub.setStyleSheet("font-size: 10px;")
+        cl.addWidget(self._ai_claude_sub)
+        lay.addWidget(ccard)
+
+        # Secondary Row: Codex & Gemini / Ollama
+        brow = QHBoxLayout()
+        brow.setSpacing(6)
+
+        xc = QFrame()
+        xc.setObjectName("card")
+        xl = QVBoxLayout(xc)
+        xl.setContentsMargins(9, 6, 9, 6)
+        xl.setSpacing(2)
+        xt = QLabel("Codex CLI")
+        xt.setStyleSheet("font-size: 11px; font-weight: 700; color: #34D399;")
+        self._ai_codex_val = QLabel("0 tokens")
+        self._ai_codex_val.setStyleSheet("font-size: 12px; font-weight: 700;")
+        self._ai_codex_sub = QLabel("Not detected")
+        self._ai_codex_sub.setObjectName("muted")
+        self._ai_codex_sub.setStyleSheet("font-size: 10px;")
+        xl.addWidget(xt)
+        xl.addWidget(self._ai_codex_val)
+        xl.addWidget(self._ai_codex_sub)
+
+        gc = QFrame()
+        gc.setObjectName("card")
+        gl = QVBoxLayout(gc)
+        gl.setContentsMargins(9, 6, 9, 6)
+        gl.setSpacing(2)
+        gt = QLabel("Gemini & Ollama")
+        gt.setStyleSheet("font-size: 11px; font-weight: 700; color: #38BDF8;")
+        self._ai_gem_val = QLabel("0 active")
+        self._ai_gem_val.setStyleSheet("font-size: 12px; font-weight: 700;")
+        self._ai_gem_sub = QLabel("Ollama: idle")
+        self._ai_gem_sub.setObjectName("muted")
+        self._ai_gem_sub.setStyleSheet("font-size: 10px;")
+        gl.addWidget(gt)
+        gl.addWidget(self._ai_gem_val)
+        gl.addWidget(self._ai_gem_sub)
+
+        brow.addWidget(xc, 1)
+        brow.addWidget(gc, 1)
+        lay.addLayout(brow, 1)
+        return w
+
+    # ---------------- Tab 9: Settings ----------------
 
     def _build_settings_tab(self) -> QWidget:
         w = QWidget()
@@ -1095,7 +1234,7 @@ class NotchWindow(QWidget):
         inner = QWidget()
         form = QGridLayout(inner)
         form.setContentsMargins(4, 2, 6, 2)
-        form.setSpacing(7)
+        form.setSpacing(5)
 
         form.addWidget(QLabel("Theme"), 0, 0)
         self._cmb_theme = QComboBox()
@@ -1107,7 +1246,7 @@ class NotchWindow(QWidget):
         self._cmb_theme.currentIndexChanged.connect(self._on_theme_changed)
         form.addWidget(self._cmb_theme, 0, 1)
 
-        form.addWidget(QLabel("Pixel Companion"), 1, 0)
+        form.addWidget(QLabel("Companion"), 1, 0)
         self._cmb_pet = QComboBox()
         for pid, pname in PET_LABELS.items():
             self._cmb_pet.addItem(pname, pid)
@@ -1117,7 +1256,7 @@ class NotchWindow(QWidget):
         self._cmb_pet.currentIndexChanged.connect(self._on_pet_changed)
         form.addWidget(self._cmb_pet, 1, 1)
 
-        form.addWidget(QLabel("Monitor & Offset"), 2, 0)
+        form.addWidget(QLabel("Monitor"), 2, 0)
         pos_row = QHBoxLayout()
         self._cmb_mon = QComboBox()
         for i, scr in enumerate(QGuiApplication.screens()):
@@ -1127,7 +1266,7 @@ class NotchWindow(QWidget):
             self._cmb_mon.setCurrentIndex(self.cfg.monitor_index)
         self._cmb_mon.currentIndexChanged.connect(self._on_pos_changed)
         self._spn_offset = QSpinBox()
-        self._spn_offset.setRange(0, 40)
+        self._spn_offset.setRange(0, 30)
         self._spn_offset.setSuffix(" px")
         self._spn_offset.setValue(self.cfg.top_offset)
         self._spn_offset.valueChanged.connect(self._on_pos_changed)
@@ -1138,27 +1277,31 @@ class NotchWindow(QWidget):
         form.addWidget(QLabel("Weather City"), 3, 0)
         city_row = QHBoxLayout()
         self._edt_city = QLineEdit(self.cfg.weather_city)
-        self._edt_city.setPlaceholderText("Auto-detect via IP")
+        self._edt_city.setPlaceholderText("Auto via IP")
         b_city = QPushButton("Apply")
         b_city.clicked.connect(self._on_city_apply)
         city_row.addWidget(self._edt_city, 1)
         city_row.addWidget(b_city)
         form.addLayout(city_row, 3, 1)
 
+        form.addWidget(QLabel("Claude Daily Goal"), 4, 0)
+        self._spn_ai_goal = QSpinBox()
+        self._spn_ai_goal.setRange(50000, 10000000)
+        self._spn_ai_goal.setSingleStep(50000)
+        self._spn_ai_goal.setSuffix(" tok")
+        self._spn_ai_goal.setValue(self.cfg.ai_daily_token_limit)
+        self._spn_ai_goal.valueChanged.connect(self._on_ai_goal_changed)
+        form.addWidget(self._spn_ai_goal, 4, 1)
+
         self._chk_gaming = QCheckBox("Auto slim strip in fullscreen games")
         self._chk_gaming.setChecked(self.cfg.auto_gaming_strip)
         self._chk_gaming.stateChanged.connect(self._on_toggles_changed)
-        form.addWidget(self._chk_gaming, 4, 0, 1, 2)
+        form.addWidget(self._chk_gaming, 5, 0, 1, 2)
 
         self._chk_viz = QCheckBox("Live WASAPI audio visualizer bars")
         self._chk_viz.setChecked(self.cfg.enable_audio_visualizer)
         self._chk_viz.stateChanged.connect(self._on_toggles_changed)
-        form.addWidget(self._chk_viz, 5, 0, 1, 2)
-
-        self._chk_lyrics = QCheckBox("Auto-fetch synced lyrics (LRCLib)")
-        self._chk_lyrics.setChecked(self.cfg.enable_lyrics)
-        self._chk_lyrics.stateChanged.connect(self._on_toggles_changed)
-        form.addWidget(self._chk_lyrics, 6, 0, 1, 2)
+        form.addWidget(self._chk_viz, 6, 0, 1, 2)
 
         self._chk_startup = QCheckBox("Launch Pixo when Windows starts")
         self._chk_startup.setChecked(self.cfg.launch_at_startup)
@@ -1177,7 +1320,6 @@ class NotchWindow(QWidget):
         self._media_svc.media_updated.connect(self._on_media_updated)
         self._audio_viz.levels_updated.connect(self._on_audio_levels)
         self._online.weather_updated.connect(self._on_weather_updated)
-        self._online.lyrics_updated.connect(self._on_lyrics_updated)
 
         self._notifs.notifications_changed.connect(self._refresh_notifications_ui)
         self._notifs.toast_pushed.connect(self._on_toast_pushed)
@@ -1194,6 +1336,8 @@ class NotchWindow(QWidget):
         self._dev_test.camera_frame.connect(self._on_camera_frame)
         self._dev_test.camera_status.connect(self._cam_status_lbl.setText)
 
+        self._ai_svc.usage_updated.connect(self._on_ai_usage_updated)
+
         cb = QApplication.clipboard()
         if cb is not None:
             cb.dataChanged.connect(self._on_clipboard_changed)
@@ -1206,6 +1350,7 @@ class NotchWindow(QWidget):
 
         self._online.fetch_weather(self.cfg.weather_city)
         self._notifs.poll_windows_notifications()
+        self._ai_svc.refresh_async()
 
         self._tick_timer = QTimer(self)
         self._tick_timer.timeout.connect(self._on_second_tick)
@@ -1215,13 +1360,16 @@ class NotchWindow(QWidget):
         self._notif_timer.timeout.connect(self._notifs.poll_windows_notifications)
         self._notif_timer.start(4000)
 
+        self._ai_timer = QTimer(self)
+        self._ai_timer.timeout.connect(self._ai_svc.refresh_async)
+        self._ai_timer.start(60_000)
+
         self._weather_timer = QTimer(self)
         self._weather_timer.timeout.connect(
             lambda: self._online.fetch_weather(self.cfg.weather_city)
         )
         self._weather_timer.start(20 * 60 * 1000)
 
-        # Initial brightness & power profile query
         QTimer.singleShot(300, self._refresh_hw_controls)
         self._on_second_tick()
 
@@ -1254,21 +1402,20 @@ class NotchWindow(QWidget):
         if mode == self.MODE_EXPANDED:
             w, h = self.cfg.expanded_width, self.cfg.expanded_height
         elif mode == self.MODE_SLIM:
-            w, h = 380, 28
+            w, h = 340, 26
         else:
             if self._capture.is_recording:
-                w = 220
+                w = 196
             elif self._media.active and self._media.title:
-                w = 286
+                w = 248
             elif self._timer_running:
-                w = 216
+                w = 190
             else:
-                # Idle: ONLY Cat + Time (compact & sleek)
                 w = self.cfg.compact_width
                 if self._stats.mic_muted or self._stats.mic_active_apps:
-                    w += 14
+                    w += 12
             if self._drag_hover:
-                w = max(w, 260)
+                w = max(w, 230)
             h = self.cfg.compact_height
 
         x = geo.x() + (geo.width() - w) // 2
@@ -1297,6 +1444,9 @@ class NotchWindow(QWidget):
             self._dev_test.stop_mic_monitor()
         elif self._current_tab == self.TAB_TEST:
             self._dev_test.start_mic_monitor(self._cmb_mic_dev.currentData())
+        elif self._current_tab == self.TAB_AI:
+            self._ai_svc.refresh_async()
+        self._update_tint_target()
         self._reposition(animate=True)
         self.update()
 
@@ -1304,7 +1454,7 @@ class NotchWindow(QWidget):
         self._hover_active = True
         self._collapse_timer.stop()
         if self._mode == self.MODE_COMPACT:
-            self._expand_delay_timer.start(140)
+            self._expand_delay_timer.start(130)
         super().enterEvent(event)
 
     def leaveEvent(self, event) -> None:
@@ -1351,7 +1501,7 @@ class NotchWindow(QWidget):
         self._pinned = False
         self._btn_pin.setText("Pin")
         self._tile_slim.setProperty("active", "true" if self._manual_slim else "false")
-        self._tile_slim.setText(f"Gaming Strip\n{'On' if self._manual_slim else 'Off'}")
+        self._tile_slim.setText(f"Slim HUD\n{'On' if self._manual_slim else 'Off'}")
         self._apply_theme()
         self._set_mode(self.MODE_SLIM if self._manual_slim else self.MODE_COMPACT)
 
@@ -1368,6 +1518,8 @@ class NotchWindow(QWidget):
             btn.set_active(i == index, self._theme.text_secondary, self._theme.text_primary)
         if index == self.TAB_NOTIF:
             self._notifs.mark_all_read()
+        if index == self.TAB_AI:
+            self._ai_svc.refresh_async()
         if index == self.TAB_TEST and self._mode == self.MODE_EXPANDED:
             self._dev_test.start_mic_monitor(self._cmb_mic_dev.currentData())
             self._refresh_mic_apps_ui()
@@ -1376,6 +1528,7 @@ class NotchWindow(QWidget):
             if index != self.TAB_TEST:
                 self._dev_test.stop_camera()
                 self._btn_cam_toggle.setText("Start Cam")
+        self._update_tint_target()
 
     # ---------------- Drag & Drop Files ----------------
 
@@ -1411,64 +1564,69 @@ class NotchWindow(QWidget):
         self._refresh_pill()
         self.update()
 
-    # ---------------- Media, Spectrum & Lyrics ----------------
+    # ---------------- Album-Adaptive Media Player ----------------
 
     def _on_media_updated(self, info: MediaInfo) -> None:
-        prev_key = f"{self._media.title}|{self._media.artist}"
-        new_key = f"{info.title}|{info.artist}"
         was_active = self._media.active and bool(self._media.title)
         self._media = info
 
         self._pill_pet.set_music_mode(info.is_playing)
         self._pill_spec.set_playing(info.is_playing)
         self._m_spec.set_playing(info.is_playing)
+        self._m_seek.set_playing(info.is_playing)
 
         if info.active and info.title:
             self._m_title.setText(info.title)
-            artist_line = info.artist or info.album or info.app_display
-            self._m_artist.setText(artist_line)
-            self._m_app.setText(info.app_display.upper())
-            self._btn_play.setText("⏸  Pause" if info.is_playing else "▶  Play")
+            self._m_artist.setText(info.artist or info.album or info.app_display)
+            self._btn_play.setText("⏸" if info.is_playing else "▶")
             self._m_seek.set_progress(info.position, info.duration)
             self._m_pos.setText(_fmt_time(info.position))
-            self._m_dur.setText(_fmt_time(info.duration))
+            rem = max(0, info.duration - info.position)
+            self._m_dur.setText(f"-{_fmt_time(rem)}" if info.duration > 0 else "0:00")
+
+            # Source app badge on album art corner
+            app_d = info.app_display.lower()
+            if "spotify" in app_d:
+                self._m_app_badge.setText("SP")
+                self._m_app_badge.setStyleSheet("background:#1DB954;color:#000;border-radius:6px;font-size:8px;font-weight:800;")
+            elif "chrome" in app_d or "edge" in app_d:
+                self._m_app_badge.setText("▶")
+                self._m_app_badge.setStyleSheet("background:#EF4444;color:#FFF;border-radius:6px;font-size:9px;font-weight:800;")
+            else:
+                self._m_app_badge.setText(info.app_display[:2].upper() or "♪")
+                self._m_app_badge.setStyleSheet("background:#1E293B;color:#FFF;border-radius:6px;font-size:8px;font-weight:800;")
 
             art_key = f"{info.title}|{info.artist}|{len(info.thumbnail_b64)}"
             if art_key != self._last_art_key:
                 self._last_art_key = art_key
                 self._media_art_pix = info.to_pixmap()
+                self._media_accent = extract_dominant_color(self._media_art_pix, self._theme.accent)
+                self._m_seek.set_colors(self._media_accent, self._theme.is_light)
+                self._m_spec.set_accent(self._media_accent.name())
+                self._pill_spec.set_accent(self._media_accent.name())
+                self._update_tint_target()
 
             if self._media_art_pix is not None:
-                self._m_art.setPixmap(rounded_pixmap(self._media_art_pix, 68, 14))
-                self._pill_art.setPixmap(rounded_pixmap(self._media_art_pix, 20, 6))
+                self._m_art.setPixmap(rounded_pixmap(self._media_art_pix, 58, 12))
+                self._pill_art.setPixmap(rounded_pixmap(self._media_art_pix, 18, 5))
             else:
                 self._m_art.clear()
                 self._m_art.setText("♪")
                 self._pill_art.clear()
                 self._pill_art.setText("♪")
-
-            if new_key != prev_key:
-                self._lyrics_key = new_key
-                self._lyrics_lines = []
-                if self.cfg.enable_lyrics:
-                    self._m_lyric.setText("Searching synced lyrics...")
-                    self._online.fetch_lyrics(info.title, info.artist)
-                else:
-                    self._m_lyric.setText("Lyrics disabled in Settings.")
-            else:
-                self._update_active_lyric(info.position)
         else:
             self._m_title.setText("Nothing Playing")
-            self._m_artist.setText("Play music in Spotify, Chrome, Edge, or VLC")
-            self._m_app.setText("IDLE")
-            self._btn_play.setText("▶  Play")
+            self._m_artist.setText("Play music in Spotify or browser")
+            self._btn_play.setText("▶")
             self._m_seek.set_progress(0, 0)
-            self._m_pos.setText("00:00")
-            self._m_dur.setText("00:00")
+            self._m_pos.setText("0:00")
+            self._m_dur.setText("-0:00")
             self._m_art.clear()
             self._m_art.setText("♪")
             self._pill_art.clear()
-            self._m_lyric.setText("Synced lyrics appear here while music plays.")
+            self._media_art_pix = None
+            self._last_art_key = ""
+            self._update_tint_target()
 
         now_active = info.active and bool(info.title)
         if now_active != was_active and self._mode == self.MODE_COMPACT:
@@ -1479,26 +1637,6 @@ class NotchWindow(QWidget):
         if self._media.is_playing:
             self._pill_spec.set_levels(levels)
             self._m_spec.set_levels(levels)
-
-    def _on_lyrics_updated(self, track_key: str, lines: list) -> None:
-        if track_key != self._lyrics_key:
-            return
-        self._lyrics_lines = lines
-        if not lines:
-            self._m_lyric.setText("No synced lyrics found for this track.")
-        else:
-            self._update_active_lyric(self._media.position)
-
-    def _update_active_lyric(self, pos_sec: int) -> None:
-        if not self._lyrics_lines:
-            return
-        active_line = self._lyrics_lines[0][1]
-        for sec, txt in self._lyrics_lines:
-            if sec <= pos_sec + 1:
-                active_line = txt
-            else:
-                break
-        self._m_lyric.setText(active_line)
 
     # ---------------- 1-Second Telemetry, Timer & Pill Display ----------------
 
@@ -1516,7 +1654,6 @@ class NotchWindow(QWidget):
         prog = (self._timer_left_sec / self._timer_total_sec) if self._timer_total_sec > 0 else 0.0
         self._timer_ring.set_state(prog, left_str, self._theme.accent, self._theme.text_primary)
 
-        # Sample system telemetry + mic apps every 2s
         now_m = time.monotonic()
         scan_mic_apps = (now_m - self._last_mic_scan) >= 2.0
         if scan_mic_apps:
@@ -1525,31 +1662,30 @@ class NotchWindow(QWidget):
 
         if scan_mic_apps:
             curr_apps = set(self._stats.mic_active_apps)
-            newly_started = curr_apps - self._prev_mic_apps
-            for app_name in newly_started:
-                self._notifs.push("Microphone", f"Microphone: {app_name}", "Currently accessing your microphone")
+            for app_name in curr_apps - self._prev_mic_apps:
+                self._notifs.push("Microphone", f"Using mic: {app_name}", "Active audio capture")
             self._prev_mic_apps = curr_apps
             n_apps = len(curr_apps)
-            self._tile_mic_apps.setText(
-                f"Mic Monitor\n{n_apps} active" if n_apps else "Mic Monitor\nNo apps"
-            )
+            self._tile_mic_apps.setText(f"Mic Apps\n{n_apps} active" if n_apps else "Mic Apps\nNone")
             self._tile_mic_apps.setProperty("active", "true" if n_apps > 0 else "false")
             self._tile_mic_apps.style().unpolish(self._tile_mic_apps)
             self._tile_mic_apps.style().polish(self._tile_mic_apps)
             if self._current_tab == self.TAB_TEST:
                 self._refresh_mic_apps_ui()
 
-        # Update Widgets Telemetry lines
         self._line_cpu.set_metric(self._stats.cpu_pct, f"{self._stats.cpu_pct:.0f}%", self._theme.text_primary)
         self._line_dsk.set_metric(self._stats.disk_pct, f"{self._stats.disk_pct:.0f}%", self._theme.text_primary)
         self._line_ram.set_metric(self._stats.ram_pct, f"{self._stats.ram_pct:.0f}%", self._theme.text_primary)
         self._lbl_net_row.setText(
-            f"↓ {self._stats.net_down_kbps:.0f} KB/s    ↑ {self._stats.net_up_kbps:.0f} KB/s"
+            f"↓ {self._stats.net_down_kbps:.0f} KB/s   ↑ {self._stats.net_up_kbps:.0f} KB/s"
         )
 
-        # Update Controls Volume & Mic tiles
         if not self._cap_vol._dragging:
             self._cap_vol.set_value(self._stats.volume_pct)
+        self._m_vol_slider.blockSignals(True)
+        self._m_vol_slider.setValue(self._stats.volume_pct)
+        self._m_vol_slider.blockSignals(False)
+
         self._tile_spk.setText("Sound\nMuted" if self._stats.speaker_muted else "Sound\nOn")
         self._tile_spk.setProperty("active", "true" if self._stats.speaker_muted else "false")
         self._tile_spk.style().unpolish(self._tile_spk)
@@ -1557,21 +1693,19 @@ class NotchWindow(QWidget):
 
         if self._stats.mic_muted is not None:
             m_txt = f"Muted ({self._stats.mic_count})" if self._stats.mic_muted else f"On ({self._stats.mic_count})"
-            self._tile_mic.setText(f"Mic (PC-Wide)\n{m_txt}")
+            self._tile_mic.setText(f"Mic (All)\n{m_txt}")
             self._tile_mic.setProperty("active", "true" if self._stats.mic_muted else "false")
             self._tile_mic.style().unpolish(self._tile_mic)
             self._tile_mic.style().polish(self._tile_mic)
-            self._btn_test_mic_mute.setText("Unmute All Mics" if self._stats.mic_muted else "Mute All Mics")
+            self._btn_test_mic_mute.setText("Unmute Mics" if self._stats.mic_muted else "Mute Mics")
 
-        # Update Slim Gaming strip
         now_str = time.strftime("%I:%M %p").lstrip("0")
         self._slim_cpu.setText(f"CPU {self._stats.cpu_pct:.0f}%")
         self._slim_ram.setText(f"RAM {self._stats.ram_pct:.0f}%")
         self._slim_net.setText(f"↓ {self._stats.net_down_kbps:.0f} KB/s")
         self._slim_clock.setText(now_str)
-        self._slim_media.setText(self._media.title[:20] if self._media.active else "")
+        self._slim_media.setText(self._media.title[:18] if self._media.active else "")
 
-        # Auto gaming slim strip switch
         if self._mode != self.MODE_EXPANDED and not self._manual_slim:
             want_slim = self.cfg.auto_gaming_strip and self._stats.fullscreen_active
             if want_slim and self._mode != self.MODE_SLIM:
@@ -1587,31 +1721,28 @@ class NotchWindow(QWidget):
         if now_str is None:
             now_str = time.strftime("%I:%M %p").lstrip("0")
 
-        # Status dot: Red if mic muted, Orange if an app is actively using mic
         if self._stats.mic_muted:
-            self._pill_dot.setStyleSheet("border-radius: 3.5px; background: #FB7185;")
+            self._pill_dot.setStyleSheet("border-radius: 3px; background: #FB7185;")
             self._pill_dot.setVisible(True)
-            self._hdr_dot.setStyleSheet("border-radius: 3.5px; background: #FB7185;")
+            self._hdr_dot.setStyleSheet("border-radius: 3px; background: #FB7185;")
         elif self._stats.mic_active_apps:
-            self._pill_dot.setStyleSheet("border-radius: 3.5px; background: #F59E0B;")
+            self._pill_dot.setStyleSheet("border-radius: 3px; background: #F59E0B;")
             self._pill_dot.setVisible(True)
-            self._hdr_dot.setStyleSheet("border-radius: 3.5px; background: #F59E0B;")
+            self._hdr_dot.setStyleSheet("border-radius: 3px; background: #F59E0B;")
         else:
             self._pill_dot.setVisible(False)
-            self._hdr_dot.setStyleSheet("border-radius: 3.5px; background: #34D399;")
+            self._hdr_dot.setStyleSheet("border-radius: 3px; background: #34D399;")
 
-        # 1) Recording active -> show recording indicator
         if self._capture.is_recording:
             self._pill_pet.setVisible(False)
             self._pill_art.setVisible(False)
             self._pill_spec.setVisible(False)
-            self._pill_title.setText("Screen Recording")
+            self._pill_title.setText("Recording")
             self._pill_rec_lbl.setText(f"● REC {_fmt_time(self._rec_elapsed)}")
             self._pill_rec_lbl.setVisible(True)
             return
         self._pill_rec_lbl.setVisible(False)
 
-        # 2) Media active -> show album art + title · artist + spectrum
         if self._media.active and self._media.title:
             self._pill_pet.setVisible(False)
             self._pill_art.setVisible(True)
@@ -1619,33 +1750,33 @@ class NotchWindow(QWidget):
             label = self._media.title
             if self._media.artist:
                 label = f"{self._media.title} · {self._media.artist}"
-            if len(label) > 28:
-                label = label[:26] + "…"
+            if len(label) > 24:
+                label = label[:22] + "…"
             self._pill_title.setText(label)
             return
 
-        # 3) Idle -> ONLY Cat + Time (and optional timer if actively running)
+        # Idle -> ONLY Cat + Time
         self._pill_art.setVisible(False)
         self._pill_spec.setVisible(False)
         self._pill_pet.setVisible(self.cfg.pet != "none")
         if self._timer_running:
-            self._pill_title.setText(f"{now_str}  ·  ⏱ {_fmt_time(self._timer_left_sec)}")
+            self._pill_title.setText(f"{now_str} · ⏱ {_fmt_time(self._timer_left_sec)}")
         else:
             self._pill_title.setText(now_str)
 
-    # ---------------- Notifications Handlers ----------------
+    # ---------------- Notifications UI (App Icon + Rel Time) ----------------
 
     def _toggle_dnd(self) -> None:
         self._notifs.dnd_enabled = not self._notifs.dnd_enabled
         dnd = self._notifs.dnd_enabled
         self._btn_dnd.setText("DND: On" if dnd else "DND: Off")
-        self._tile_dnd.setText(f"Focus / DND\n{'On' if dnd else 'Off'}")
+        self._tile_dnd.setText(f"Focus\n{'On' if dnd else 'Off'}")
         self._tile_dnd.setProperty("active", "true" if dnd else "false")
         self._tile_dnd.style().unpolish(self._tile_dnd)
         self._tile_dnd.style().polish(self._tile_dnd)
 
     def _on_toast_pushed(self, item: NotchNotification) -> None:
-        self._toast_lbl.setText(f"{item.app}: {item.title}")
+        self._toast_lbl.setText(f"{item.app} · {item.title}")
         self._toast_banner.setVisible(True)
         self._toast_clear_timer.start(3500)
 
@@ -1662,50 +1793,82 @@ class NotchWindow(QWidget):
                 it.widget().deleteLater()
 
         if not self._notifs.items:
-            empty = QLabel("No notifications yet.\nWindows alerts & Pixo events appear here.")
+            empty = QLabel("No notifications yet.")
             empty.setObjectName("muted")
             empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            empty.setContentsMargins(12, 36, 12, 36)
+            empty.setContentsMargins(10, 32, 10, 32)
             self._notif_lay.insertWidget(0, empty)
             return
 
         for n in self._notifs.items:
             card = QFrame()
             card.setObjectName("card")
-            cl = QVBoxLayout(card)
-            cl.setContentsMargins(10, 7, 10, 7)
-            cl.setSpacing(2)
+            cl = QHBoxLayout(card)
+            cl.setContentsMargins(8, 6, 8, 6)
+            cl.setSpacing(8)
 
-            top = QHBoxLayout()
-            app_lbl = QLabel(n.app.upper())
-            app_lbl.setStyleSheet(f"font-size: 10px; font-weight: 700; color: {self._theme.accent};")
-            ts_lbl = QLabel(n.timestamp_str)
-            ts_lbl.setObjectName("muted")
-            ts_lbl.setStyleSheet("font-size: 10px;")
-            top.addWidget(app_lbl)
-            top.addStretch()
-            top.addWidget(ts_lbl)
-            cl.addLayout(top)
+            # Rounded colored app icon badge
+            brand = app_brand_color(n.app)
+            badge = QLabel(n.app[:1].upper() if n.app else "N")
+            badge.setFixedSize(26, 26)
+            badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            badge.setStyleSheet(
+                f"background: {brand}; color: #FFFFFF; border-radius: 8px; font-size: 12px; font-weight: 800;"
+            )
+            cl.addWidget(badge)
 
+            mid = QVBoxLayout()
+            mid.setSpacing(1)
             t_lbl = QLabel(n.title)
-            t_lbl.setStyleSheet("font-weight: 600; font-size: 12px;")
-            t_lbl.setWordWrap(True)
-            cl.addWidget(t_lbl)
-            if n.body:
-                b_lbl = QLabel(n.body)
-                b_lbl.setObjectName("muted")
-                b_lbl.setWordWrap(True)
-                b_lbl.setStyleSheet("font-size: 11px;")
-                cl.addWidget(b_lbl)
+            t_lbl.setStyleSheet("font-weight: 600; font-size: 11px;")
+            mid.addWidget(t_lbl)
+            sub_txt = f"{n.app} · {n.body}" if n.body else n.app
+            b_lbl = QLabel(sub_txt)
+            b_lbl.setObjectName("muted")
+            b_lbl.setStyleSheet("font-size: 10px;")
+            mid.addWidget(b_lbl)
+            cl.addLayout(mid, 1)
+
+            ts_lbl = QLabel(n.rel_time)
+            ts_lbl.setObjectName("muted")
+            ts_lbl.setStyleSheet("font-size: 10px; font-weight: 600;")
+            cl.addWidget(ts_lbl, 0, Qt.AlignmentFlag.AlignTop)
 
             self._notif_lay.insertWidget(self._notif_lay.count() - 1, card)
+
+    # ---------------- AI Usage Handlers ----------------
+
+    def _on_ai_usage_updated(self, snap: AIUsageSnapshot) -> None:
+        self._ai_snap = snap
+        self._ai_updated_lbl.setText(f"· {snap.updated_str}")
+
+        c = snap.claude
+        goal = max(1, self.cfg.ai_daily_token_limit)
+        pct = min(100.0, (c.today_tokens / goal) * 100.0)
+        self._ai_claude_line.set_metric(pct, f"{fmt_tokens(c.today_tokens)}", self._theme.text_primary)
+        self._ai_claude_model.setText(f"· {c.top_model}" if c.top_model else f"· {c.status_note}")
+        self._ai_claude_cost.setText(f"${c.est_cost_usd:.2f} est")
+        self._ai_claude_sub.setText(
+            f"Today: {fmt_tokens(c.today_tokens)} ({c.today_msgs} msgs)  ·  7d: {fmt_tokens(c.week_tokens)}"
+        )
+
+        x = snap.codex
+        self._ai_codex_val.setText(f"{fmt_tokens(x.today_tokens)} today")
+        self._ai_codex_sub.setText(
+            f"7d: {fmt_tokens(x.week_tokens)} · {x.sessions_today} today" if x.installed else "No ~/.codex logs"
+        )
+
+        g = snap.gemini
+        ol = f"Ollama: {', '.join(snap.ollama_models[:2])}" if snap.ollama_models else "Ollama: idle"
+        self._ai_gem_val.setText(f"{g.sessions_today} active today" if g.installed else "Idle")
+        self._ai_gem_sub.setText(f"AGY 7d: {g.week_msgs} · {ol}")
 
     # ---------------- Shelf & QR Handlers ----------------
 
     def _pick_shelf_files(self) -> None:
         was_pinned = self._pinned
         self._pinned = True
-        files, _ = QFileDialog.getOpenFileNames(self, "Add Files to Notch Shelf")
+        files, _ = QFileDialog.getOpenFileNames(self, "Add Files to Pixo Shelf")
         self._pinned = was_pinned
         for f in files:
             if f and f not in self.cfg.shelf_files:
@@ -1754,7 +1917,7 @@ class NotchWindow(QWidget):
         url = self._wifi_share.start()
         self._qr_url_lbl.setText(url)
         try:
-            self._qr_img.setPixmap(render_qr_pixmap(url, pixel_size=136))
+            self._qr_img.setPixmap(render_qr_pixmap(url, pixel_size=116))
         except Exception as exc:
             self._qr_img.setText(f"QR Error:\n{exc}")
         self._shelf_stack.setCurrentIndex(1)
@@ -1766,11 +1929,11 @@ class NotchWindow(QWidget):
                 item.widget().deleteLater()
 
         if not self.cfg.shelf_files:
-            empty = QLabel("Drag & drop files onto the Notch pill, or click + Add Files.")
+            empty = QLabel("Drag & drop files onto Pixo, or click + Add.")
             empty.setObjectName("muted")
             empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
             empty.setWordWrap(True)
-            empty.setContentsMargins(12, 36, 12, 36)
+            empty.setContentsMargins(10, 28, 10, 28)
             self._shelf_list_lay.insertWidget(0, empty)
             return
 
@@ -1778,22 +1941,25 @@ class NotchWindow(QWidget):
             row = QFrame()
             row.setObjectName("card")
             rl = QHBoxLayout(row)
-            rl.setContentsMargins(9, 6, 9, 6)
-            rl.setSpacing(6)
+            rl.setContentsMargins(8, 4, 8, 4)
+            rl.setSpacing(5)
             name = os.path.basename(path) or path
             sz = _fmt_size(path)
-            lbl = QLabel(f"{name}" + (f"  ({sz})" if sz else ""))
+            lbl = QLabel(f"{name}" + (f" ({sz})" if sz else ""))
+            lbl.setStyleSheet("font-size: 11px;")
             lbl.setToolTip(path)
             rl.addWidget(lbl, 1)
 
             b_copy = QPushButton("Copy")
-            b_copy.setFixedHeight(24)
+            b_copy.setFixedHeight(20)
+            b_copy.setStyleSheet("font-size: 10px; padding: 1px 6px;")
             b_copy.clicked.connect(lambda _=False, p=path: self._copy_file_to_clipboard(p))
             b_open = QPushButton("Open")
-            b_open.setFixedHeight(24)
+            b_open.setFixedHeight(20)
+            b_open.setStyleSheet("font-size: 10px; padding: 1px 6px;")
             b_open.clicked.connect(lambda _=False, p=path: self._open_shelf_file(p))
             b_del = QPushButton("×")
-            b_del.setFixedSize(24, 24)
+            b_del.setFixedSize(20, 20)
             b_del.clicked.connect(lambda _=False, p=path: self._remove_shelf_file(p))
             rl.addWidget(b_copy)
             rl.addWidget(b_open)
@@ -1862,7 +2028,7 @@ class NotchWindow(QWidget):
             empty = QLabel("Copy text anywhere on your PC — clips appear here.")
             empty.setObjectName("muted")
             empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            empty.setContentsMargins(12, 36, 12, 36)
+            empty.setContentsMargins(10, 28, 10, 28)
             self._clip_lay.insertWidget(0, empty)
             return
 
@@ -1870,28 +2036,30 @@ class NotchWindow(QWidget):
             row = QFrame()
             row.setObjectName("card")
             rl = QHBoxLayout(row)
-            rl.setContentsMargins(9, 6, 9, 6)
-            rl.setSpacing(6)
+            rl.setContentsMargins(8, 4, 8, 4)
+            rl.setSpacing(5)
 
             preview = " ".join(item["text"].split())
-            if len(preview) > 46:
-                preview = preview[:44] + "…"
+            if len(preview) > 38:
+                preview = preview[:36] + "…"
             lbl = QLabel(preview)
+            lbl.setStyleSheet("font-size: 11px;")
             lbl.setToolTip(item["text"][:600])
             ts = QLabel(item["time"])
             ts.setObjectName("muted")
-            ts.setStyleSheet("font-size: 10px;")
+            ts.setStyleSheet("font-size: 9px;")
 
             b_pin = QPushButton("★" if item["pinned"] else "☆")
-            b_pin.setFixedSize(24, 24)
+            b_pin.setFixedSize(20, 20)
             b_pin.clicked.connect(lambda _=False, i=idx: self._toggle_clip_pin(i))
 
             b_copy = QPushButton("Copy")
-            b_copy.setFixedHeight(24)
+            b_copy.setFixedHeight(20)
+            b_copy.setStyleSheet("font-size: 10px; padding: 1px 6px;")
             b_copy.clicked.connect(lambda _=False, s=item["text"]: self._copy_clip_item(s))
 
             b_del = QPushButton("×")
-            b_del.setFixedSize(24, 24)
+            b_del.setFixedSize(20, 20)
             b_del.clicked.connect(lambda _=False, i=idx: self._delete_clip_item(i))
 
             rl.addWidget(lbl, 1)
@@ -1913,7 +2081,7 @@ class NotchWindow(QWidget):
             self._notifs.push(
                 "Microphone",
                 "All microphones muted" if muted else "Microphones unmuted",
-                f"Applied across {max(1, self._stats.mic_count)} input device(s)",
+                f"{max(1, self._stats.mic_count)} device(s)",
             )
             self._reposition(animate=True)
             self._refresh_pill()
@@ -1931,11 +2099,11 @@ class NotchWindow(QWidget):
         for mode, btn in self._pwr_btns.items():
             if mode == self._power_mode:
                 btn.setStyleSheet(
-                    "background: #F8FAFC; color: #0F172A; border-radius: 10px; font-weight: 700; border: none;"
+                    "background: #F8FAFC; color: #0F172A; border-radius: 9px; font-weight: 700; font-size: 10px; border: none;"
                 )
             else:
                 btn.setStyleSheet(
-                    "background: transparent; border: none; border-radius: 10px; font-weight: 600;"
+                    "background: transparent; border: none; border-radius: 9px; font-weight: 600; font-size: 10px;"
                 )
 
     def _adjust_focus_minutes(self, delta: int) -> None:
@@ -1943,7 +2111,7 @@ class NotchWindow(QWidget):
         mins = max(5, min(90, (self._timer_total_sec // 60) + delta))
         self._timer_total_sec = mins * 60
         self._timer_left_sec = self._timer_total_sec
-        self._lbl_ft_sub.setText(f"{mins} min session")
+        self._lbl_ft_sub.setText(f"{mins} min")
         self._btn_timer_play.setText("▶")
         self._timer_ring.set_state(1.0, _fmt_time(self._timer_left_sec), self._theme.accent, self._theme.text_primary)
         self._reposition(animate=True)
@@ -1968,7 +2136,7 @@ class NotchWindow(QWidget):
 
     def _do_fullscreen_shot(self) -> None:
         self.hide()
-        QTimer.singleShot(200, lambda: self._finish_fullscreen_shot())
+        QTimer.singleShot(200, self._finish_fullscreen_shot)
 
     def _finish_fullscreen_shot(self) -> None:
         self._capture.capture_fullscreen(self.cfg.monitor_index)
@@ -1989,7 +2157,7 @@ class NotchWindow(QWidget):
 
     def _on_rec_started(self) -> None:
         self._rec_elapsed = 0
-        self._btn_rec_tile.setText("⏹  Stop Recording\nRecording active")
+        self._btn_rec_tile.setText("⏹ Stop\nRecording")
         self._btn_rec_tile.setProperty("active", "true")
         self._btn_rec_tile.style().unpolish(self._btn_rec_tile)
         self._btn_rec_tile.style().polish(self._btn_rec_tile)
@@ -2001,7 +2169,7 @@ class NotchWindow(QWidget):
         QTimer.singleShot(0, self._refresh_pill)
 
     def _on_recording_saved(self, path: str) -> None:
-        self._btn_rec_tile.setText("⏺  Record Screen\nMP4 (20 FPS)")
+        self._btn_rec_tile.setText("⏺ Record\nMP4 20fps")
         self._btn_rec_tile.setProperty("active", "false")
         self._btn_rec_tile.style().unpolish(self._btn_rec_tile)
         self._btn_rec_tile.style().polish(self._btn_rec_tile)
@@ -2014,11 +2182,11 @@ class NotchWindow(QWidget):
         self._refresh_pill()
 
     def _do_color_pick(self) -> None:
-        self._notifs.push("Color Picker", "Hover target pixel...", "Sampling in 1.5s")
+        self._notifs.push("Capture", "Hover target pixel...", "Sampling in 1.5s")
         QTimer.singleShot(1500, self._capture.pick_cursor_color)
 
     def _on_color_picked(self, hex_code: str) -> None:
-        self._notifs.push("Color Picker", f"Copied {hex_code}", "Copied to clipboard")
+        self._notifs.push("Capture", f"Copied {hex_code}", "Copied to clipboard")
 
     def _on_notes_changed(self) -> None:
         self.cfg.notes = self._notes_edit.toPlainText()
@@ -2039,10 +2207,10 @@ class NotchWindow(QWidget):
         if cams:
             for i, cname in enumerate(cams):
                 self._cmb_cam_dev.addItem(cname, i)
-            self._cam_status_lbl.setText(f"{len(cams)} camera(s) found")
+            self._cam_status_lbl.setText(f"{len(cams)} cam(s)")
         else:
             self._cmb_cam_dev.addItem("No camera detected", -1)
-            self._cam_status_lbl.setText("No webcam detected")
+            self._cam_status_lbl.setText("No webcam")
         self._cmb_cam_dev.blockSignals(False)
 
     def _on_mic_test_device_changed(self) -> None:
@@ -2056,14 +2224,14 @@ class NotchWindow(QWidget):
         if self._btn_cam_toggle.text().startswith("Start"):
             cam_idx = self._cmb_cam_dev.currentData()
             if cam_idx is None or cam_idx < 0:
-                self._cam_status_lbl.setText("No webcam connected")
+                self._cam_status_lbl.setText("No webcam")
                 return
             self._dev_test.start_camera(int(cam_idx))
             self._btn_cam_toggle.setText("Stop Cam")
         else:
             self._dev_test.stop_camera()
             self._cam_preview.clear()
-            self._cam_preview.setText("Camera Off")
+            self._cam_preview.setText("Cam Off")
             self._cam_status_lbl.setText("Stopped")
             self._btn_cam_toggle.setText("Start Cam")
 
@@ -2083,29 +2251,29 @@ class NotchWindow(QWidget):
                 it.widget().deleteLater()
 
         if active:
-            hdr = QLabel("CURRENTLY ACTIVE")
-            hdr.setStyleSheet("font-size: 9px; font-weight: 700; color: #34D399; letter-spacing: 0.5px;")
+            hdr = QLabel("ACTIVE NOW")
+            hdr.setStyleSheet("font-size: 9px; font-weight: 700; color: #34D399;")
             self._mic_apps_lay.insertWidget(self._mic_apps_lay.count() - 1, hdr)
             for app_name in active:
-                row = QLabel(f"●  {app_name}")
-                row.setStyleSheet("font-size: 11px; font-weight: 600; padding: 2px 0;")
+                row = QLabel(f"● {app_name}")
+                row.setStyleSheet("font-size: 10px; font-weight: 600;")
                 self._mic_apps_lay.insertWidget(self._mic_apps_lay.count() - 1, row)
         else:
-            none_lbl = QLabel("No app currently using mic")
+            none_lbl = QLabel("No active mic apps")
             none_lbl.setObjectName("muted")
-            none_lbl.setStyleSheet("font-size: 11px;")
+            none_lbl.setStyleSheet("font-size: 10px;")
             none_lbl.setWordWrap(True)
             self._mic_apps_lay.insertWidget(self._mic_apps_lay.count() - 1, none_lbl)
 
         if recent:
-            rhdr = QLabel("RECENTLY USED")
+            rhdr = QLabel("RECENT")
             rhdr.setObjectName("muted")
-            rhdr.setStyleSheet("font-size: 9px; font-weight: 700; margin-top: 6px; letter-spacing: 0.5px;")
+            rhdr.setStyleSheet("font-size: 9px; font-weight: 700; margin-top: 4px;")
             self._mic_apps_lay.insertWidget(self._mic_apps_lay.count() - 1, rhdr)
             for app_name in recent:
-                row = QLabel(f"○  {app_name}")
+                row = QLabel(f"○ {app_name}")
                 row.setObjectName("muted")
-                row.setStyleSheet("font-size: 11px;")
+                row.setStyleSheet("font-size: 10px;")
                 self._mic_apps_lay.insertWidget(self._mic_apps_lay.count() - 1, row)
 
     # ---------------- Settings & Theme Handlers ----------------
@@ -2113,9 +2281,10 @@ class NotchWindow(QWidget):
     def _apply_theme(self) -> None:
         self._theme = get_theme(self.cfg.theme)
         self.setStyleSheet(build_stylesheet(self._theme))
-        self._pill_spec.set_accent(self._theme.accent)
-        self._m_spec.set_accent(self._theme.accent)
-        self._m_seek.set_colors(self._theme.accent, self._theme.is_light)
+        accent = self._media_accent if (self._media.active and self._media_art_pix is not None) else self._theme.accent
+        self._pill_spec.set_accent(QColor(accent).name())
+        self._m_spec.set_accent(QColor(accent).name())
+        self._m_seek.set_colors(accent, self._theme.is_light)
         self._cap_bright.set_light_mode(self._theme.is_light)
         self._cap_vol.set_light_mode(self._theme.is_light)
         self._cal_card.refresh_date(self._theme.accent)
@@ -2159,10 +2328,14 @@ class NotchWindow(QWidget):
         save_config(self.cfg)
         self._online.fetch_weather(self.cfg.weather_city)
 
+    def _on_ai_goal_changed(self, val: int) -> None:
+        self.cfg.ai_daily_token_limit = int(val)
+        save_config(self.cfg)
+        self._on_ai_usage_updated(self._ai_snap)
+
     def _on_toggles_changed(self) -> None:
         self.cfg.auto_gaming_strip = self._chk_gaming.isChecked()
         self.cfg.enable_audio_visualizer = self._chk_viz.isChecked()
-        self.cfg.enable_lyrics = self._chk_lyrics.isChecked()
         self._audio_viz.set_enabled(self.cfg.enable_audio_visualizer)
         if self.cfg.enable_audio_visualizer:
             self._audio_viz.start()

@@ -23,6 +23,7 @@ STARTUP_VALUE_NAME = "Pixo"
 
 @dataclass
 class NotchConfig:
+    config_version: int = 2
     theme: str = "black"  # black, obsidian, liquid_glass, acrylic_frost, pastel_aurora
     pet: str = "cat"  # cat, robot, ghost, axolotl, none
     monitor_index: int = 0
@@ -70,12 +71,29 @@ def load_config() -> NotchConfig:
         try:
             data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
             defaults = asdict(NotchConfig())
+            saved_ver = int(data.get("config_version", 1) or 1)
             defaults.update({k: v for k, v in data.items() if k in defaults})
+            if saved_ver < 2:
+                # Migrate v1 defaults to compact v2 Pure Black layout
+                if defaults.get("theme") == "obsidian":
+                    defaults["theme"] = "black"
+                if defaults.get("compact_width") in (176, 250):
+                    defaults["compact_width"] = 148
+                if defaults.get("compact_height") in (34, 36):
+                    defaults["compact_height"] = 30
+                if defaults.get("expanded_width") in (476, 496):
+                    defaults["expanded_width"] = 408
+                if defaults.get("expanded_height") in (296, 298):
+                    defaults["expanded_height"] = 232
+                defaults["config_version"] = 2
             # Filter out shelf files that no longer exist
             defaults["shelf_files"] = [
                 p for p in defaults.get("shelf_files", []) if os.path.exists(p)
             ]
-            return NotchConfig(**defaults)
+            cfg = NotchConfig(**defaults)
+            if saved_ver < 2:
+                save_config(cfg)
+            return cfg
         except Exception:
             pass
     cfg = NotchConfig()

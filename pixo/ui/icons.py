@@ -74,6 +74,21 @@ def draw_icon(kind: str, color: str = "#CBD5E1", size: int = 20) -> QIcon:
         p.drawArc(QRectF(w * 0.22, w * 0.22, w * 0.56, w * 0.54), 0, 180 * 16)
         p.drawRoundedRect(QRectF(w * 0.18, w * 0.50, w * 0.14, w * 0.26), 4, 4)
         p.drawRoundedRect(QRectF(w * 0.68, w * 0.50, w * 0.14, w * 0.26), 4, 4)
+    elif kind == "ai":
+        # Four-point AI sparkle + small secondary star
+        cx, cy = w * 0.46, w * 0.52
+        r_out, r_in = w * 0.27, w * 0.08
+        sp = QPainterPath()
+        sp.moveTo(cx, cy - r_out)
+        sp.quadTo(cx + r_in * 0.4, cy - r_in * 0.4, cx + r_out, cy)
+        sp.quadTo(cx + r_in * 0.4, cy + r_in * 0.4, cx, cy + r_out)
+        sp.quadTo(cx - r_in * 0.4, cy + r_in * 0.4, cx - r_out, cy)
+        sp.quadTo(cx - r_in * 0.4, cy - r_in * 0.4, cx, cy - r_out)
+        p.drawPath(sp)
+        # Small top-right star
+        sx, sy, sr = w * 0.74, w * 0.27, w * 0.10
+        p.drawLine(QPointF(sx, sy - sr), QPointF(sx, sy + sr))
+        p.drawLine(QPointF(sx - sr, sy), QPointF(sx + sr, sy))
     elif kind == "settings":
         p.drawEllipse(QPointF(w * 0.5, w * 0.5), w * 0.16, w * 0.16)
         import math
