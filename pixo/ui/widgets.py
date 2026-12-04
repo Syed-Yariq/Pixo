@@ -18,10 +18,16 @@ def extract_dominant_color(pix: QPixmap | None, fallback: str = "#818CF8") -> QC
     small = pix.scaled(16, 16, Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.FastTransformation).toImage()
     best_r = best_g = best_b = 0.0
     total_w = 0.0
+    all_r = all_g = all_b = 0.0
+    all_w = 0.0
     for y in range(small.height()):
         for x in range(small.width()):
             c = small.pixelColor(x, y)
             h, s, v, _ = c.getHsvF()
+            all_w += 0.25 + s * 2.0
+            all_r += c.red() * (0.25 + s * 2.0)
+            all_g += c.green() * (0.25 + s * 2.0)
+            all_b += c.blue() * (0.25 + s * 2.0)
             if v < 0.14 or v > 0.95:
                 continue
             weight = 0.25 + (s * s) * 2.5
@@ -30,8 +36,12 @@ def extract_dominant_color(pix: QPixmap | None, fallback: str = "#818CF8") -> QC
             best_b += c.blue() * weight
             total_w += weight
     if total_w <= 0.0:
-        return QColor(fallback)
-    col = QColor(int(best_r / total_w), int(best_g / total_w), int(best_b / total_w))
+        if all_w > 0.0:
+            col = QColor(int(all_r / all_w), int(all_g / all_w), int(all_b / all_w))
+        else:
+            return QColor(fallback)
+    else:
+        col = QColor(int(best_r / total_w), int(best_g / total_w), int(best_b / total_w))
     h, s, v, a = col.getHsvF()
     # Ensure pleasant vividness and readability
     s = max(0.38, min(0.85, s))

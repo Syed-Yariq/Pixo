@@ -6,6 +6,7 @@ import ctypes
 import os
 import threading
 import time
+import zlib
 from typing import List, Optional, Tuple
 
 from PyQt6.QtCore import (
@@ -250,6 +251,8 @@ class NotchWindow(QWidget):
 
         self._media = MediaInfo()
         self._media_art_pix: Optional[QPixmap] = None
+        self._media_art_card_pix: Optional[QPixmap] = None
+        self._media_art_pill_pix: Optional[QPixmap] = None
         self._last_art_key = ""
         self._media_accent = QColor("#F5B041")
         self._bg_tint_strength = 0.0
@@ -384,17 +387,31 @@ class NotchWindow(QWidget):
         self._bg_tint_strength = float(val)
         self.update()
 
+    def _is_glass_theme(self) -> bool:
+        return self._theme.id in ("liquid_glass", "acrylic_frost")
+
+    @staticmethod
+    def _blend_rgba(
+        base: Tuple[int, int, int, int], tint: QColor, ratio: float
+    ) -> QColor:
+        k = max(0.0, min(1.0, ratio))
+        r = int(base[0] * (1.0 - k) + tint.red() * k)
+        g = int(base[1] * (1.0 - k) + tint.green() * k)
+        b = int(base[2] * (1.0 - k) + tint.blue() * k)
+        return QColor(r, g, b, base[3])
+
     def _update_tint_target(self) -> None:
-        want = (
-            1.0
-            if (
-                self._mode == self.MODE_EXPANDED
-                and self._current_tab == self.TAB_MEDIA
-                and self._media.active
-                and self._media_art_pix is not None
-            )
-            else 0.0
-        )
+        has_art = self._media.active and self._media_art_pix is not None
+        if has_art and self._is_glass_theme():
+            want = 1.0 if (self._mode == self.MODE_EXPANDED and self._current_tab == self.TAB_MEDIA) else 0.72
+        elif (
+            has_art
+            and self._mode == self.MODE_EXPANDED
+            and self._current_tab == self.TAB_MEDIA
+        ):
+            want = 1.0
+        else:
+            want = 0.0
         self._tint_anim.stop()
         self._tint_anim.setStartValue(self._bg_tint_strength)
         self._tint_anim.setEndValue(want)
@@ -431,38 +448,46 @@ class NotchWindow(QWidget):
             radius,
         )
 
-        r1, g1, b1, a1 = self._theme.bg_rgba
-        r2, g2, b2, a2 = self._theme.bg_secondary_rgba
+        t = self._bg_tint_strength
+        glass_tint = t > 0.01 and self._is_glass_theme()
 
         grad = QLinearGradient(0, rect.top(), 0, rect.bottom())
-        grad.setColorAt(0.0, QColor(r1, g1, b1, a1))
-        grad.setColorAt(1.0, QColor(r2, g2, b2, a2))
+        if glass_tint:
+            top_mix = 0.24 * t if self._theme.is_light else 0.34 * t
+            bot_mix = 0.16 * t if self._theme.is_light else 0.22 * t
+            grad.setColorAt(0.0, self._blend_rgba(self._theme.bg_rgba, self._media_accent, top_mix))
+            grad.setColorAt(1.0, self._blend_rgba(self._theme.bg_secondary_rgba, self._media_accent, bot_mix))
+        else:
+            grad.setColorAt(0.0, QColor(*self._theme.bg_rgba))
+            grad.setColorAt(1.0, QColor(*self._theme.bg_secondary_rgba))
 
         p.setBrush(QBrush(grad))
         if self._drag_hover:
             pen = QPen(QColor(self._theme.accent), 2.0)
+        elif glass_tint:
+            rim_col = self._blend_rgba(self._theme.border_rgba, self._media_accent, 0.55 * t)
+            pen = QPen(rim_col, 1.0)
         else:
             br, bg, bb, ba = self._theme.border_rgba
             pen = QPen(QColor(br, bg, bb, ba), 1.0)
         p.setPen(pen)
         p.drawPath(path)
 
-        # Ambient radial glow from album art on the Media tab
-        if self._bg_tint_strength > 0.01 and not self._theme.is_light:
+        # Ambient radial glow from album art on Media tab or Glassmorphism styles
+        if t > 0.01 and (not self._theme.is_light or self._is_glass_theme()):
             p.save()
             p.setClipPath(path)
-            t = self._bg_tint_strength
-            cx = rect.left() + rect.width() * 0.22
-            cy = rect.top() + rect.height() * 0.56
-            rad = rect.width() * 0.68
+            cx = rect.left() + rect.width() * 0.24
+            cy = rect.top() + rect.height() * 0.54
+            rad = rect.width() * 0.72
             rg = QRadialGradient(QPointF(cx, cy), rad)
             c0 = QColor(self._media_accent)
-            c0.setAlpha(int(128 * t))
+            c0.setAlpha(int((92 if self._theme.is_light else 142) * t))
             c1 = QColor(self._media_accent)
-            c1.setAlpha(int(48 * t))
+            c1.setAlpha(int((34 if self._theme.is_light else 56) * t))
             c2 = QColor(0, 0, 0, 0)
             rg.setColorAt(0.0, c0)
-            rg.setColorAt(0.45, c1)
+            rg.setColorAt(0.48, c1)
             rg.setColorAt(1.0, c2)
             p.fillRect(rect, rg)
             p.restore()
@@ -2135,7 +2160,7 @@ class NotchWindow(QWidget):
         if info.active and info.title:
             self._m_title.setText(info.title)
             self._m_artist.setText(info.artist or info.album or info.app_display)
-            self._btn_play.setIcon(draw_icon("pause" if info.is_playing else "play", "#FFFFFF", 22))
+            self._btn_play.setIcon(draw_icon("pause" if info.is_playing else "play", self._theme.text_primary, 22))
             self._m_seek.set_progress(info.position, info.duration)
             self._m_pos.setText(_fmt_time(info.position))
             rem = max(0, info.duration - info.position)
@@ -2146,26 +2171,29 @@ class NotchWindow(QWidget):
             if "spotify" in app_d:
                 self._m_app_badge.setText("SP")
                 self._m_app_badge.setStyleSheet("background:#1DB954;color:#000;border:2px solid #0B0C10;border-radius:11px;font-size:8px;font-weight:800;")
-            elif "chrome" in app_d or "edge" in app_d:
+            elif "chrome" in app_d or "edge" in app_d or "brave" in app_d:
                 self._m_app_badge.setText("▶")
                 self._m_app_badge.setStyleSheet("background:#EF4444;color:#FFF;border:2px solid #0B0C10;border-radius:11px;font-size:9px;font-weight:800;")
             else:
                 self._m_app_badge.setText(info.app_display[:2].upper() or "♪")
                 self._m_app_badge.setStyleSheet("background:#1E293B;color:#FFF;border:2px solid #0B0C10;border-radius:11px;font-size:8px;font-weight:800;")
 
-            art_key = f"{info.title}|{info.artist}|{len(info.thumbnail_b64)}"
+            thumb_sig = zlib.crc32(info.thumbnail_b64.encode("ascii", "ignore")) if info.thumbnail_b64 else 0
+            art_key = f"{info.title}|{info.artist}|{thumb_sig}"
             if art_key != self._last_art_key:
                 self._last_art_key = art_key
                 self._media_art_pix = info.to_pixmap()
+                self._media_art_card_pix = rounded_pixmap(self._media_art_pix, 66, 14) if self._media_art_pix is not None else None
+                self._media_art_pill_pix = rounded_pixmap(self._media_art_pix, 18, 5) if self._media_art_pix is not None else None
                 self._media_accent = extract_dominant_color(self._media_art_pix, self._theme.accent)
                 self._m_seek.set_colors(self._media_accent, self._theme.is_light)
                 self._m_spec.set_accent(self._media_accent.name())
                 self._pill_spec.set_accent(self._media_accent.name())
                 self._update_tint_target()
 
-            if self._media_art_pix is not None:
-                self._m_art.setPixmap(rounded_pixmap(self._media_art_pix, 66, 14))
-                self._pill_art.setPixmap(rounded_pixmap(self._media_art_pix, 18, 5))
+            if self._media_art_card_pix is not None:
+                self._m_art.setPixmap(self._media_art_card_pix)
+                self._pill_art.setPixmap(self._media_art_pill_pix)
             else:
                 self._m_art.clear()
                 self._m_art.setText("♪")
@@ -2174,7 +2202,7 @@ class NotchWindow(QWidget):
         else:
             self._m_title.setText("Nothing Playing")
             self._m_artist.setText("Play music in Spotify or browser")
-            self._btn_play.setIcon(draw_icon("play", "#FFFFFF", 22))
+            self._btn_play.setIcon(draw_icon("play", self._theme.text_primary, 22))
             self._m_seek.set_progress(0, 0)
             self._m_pos.setText("0:00")
             self._m_dur.setText("-0:00")
@@ -2182,6 +2210,8 @@ class NotchWindow(QWidget):
             self._m_art.setText("♪")
             self._pill_art.clear()
             self._media_art_pix = None
+            self._media_art_card_pix = None
+            self._media_art_pill_pix = None
             self._last_art_key = ""
             self._update_tint_target()
 
@@ -3121,8 +3151,13 @@ class NotchWindow(QWidget):
         self._cap_vol.set_light_mode(self._theme.is_light)
         self._cal_card.refresh_date(self._theme.accent)
         self._tile_theme.setText(f"Theme\n{self._theme.name}")
+        self._btn_prev.setIcon(draw_icon("prev", self._theme.text_secondary, 20))
+        self._btn_play.setIcon(draw_icon("pause" if self._media.is_playing else "play", self._theme.text_primary, 22))
+        self._btn_next.setIcon(draw_icon("next", self._theme.text_secondary, 20))
+        self._btn_m_vol.setIcon(draw_icon("volume", self._theme.text_secondary, 15))
         for i, btn in enumerate(self._nav_btns):
             btn.set_active(i == self._current_tab, self._theme.text_secondary, self._theme.text_primary)
+        self._update_tint_target()
         self.update()
 
     def _cycle_theme(self) -> None:

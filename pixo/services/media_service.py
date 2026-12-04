@@ -43,6 +43,8 @@ class MediaInfo:
             return "Spotify"
         if "chrome" in raw.lower():
             return "Chrome"
+        if "brave" in raw.lower():
+            return "Brave"
         if "msedge" in raw.lower():
             return "Edge"
         if "firefox" in raw.lower():
@@ -63,6 +65,19 @@ class MediaInfo:
         try:
             raw = base64.b64decode(self.thumbnail_b64)
             img = QImage.fromData(raw)
+            if img.isNull():
+                import io
+                from PIL import Image
+
+                pil_img = Image.open(io.BytesIO(raw)).convert("RGBA")
+                w, h = pil_img.size
+                img = QImage(
+                    pil_img.tobytes("raw", "RGBA"),
+                    w,
+                    h,
+                    w * 4,
+                    QImage.Format.Format_RGBA8888,
+                ).copy()
             if img.isNull():
                 return None
             return QPixmap.fromImage(img)

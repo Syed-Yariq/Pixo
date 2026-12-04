@@ -5,11 +5,11 @@ $asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-O
     $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'
 })[0]
 
-function Await-WinRT($WinRtTask, $ResultType) {
+function Await-WinRT($WinRtTask, $ResultType, [int]$TimeoutMs = 2000) {
     if ($null -eq $WinRtTask) { return $null }
     try {
         $netTask = $asTaskGeneric.MakeGenericMethod($ResultType).Invoke($null, @($WinRtTask))
-        $netTask.Wait(1500) | Out-Null
+        $netTask.Wait($TimeoutMs) | Out-Null
         if ($netTask.IsCompleted -and -not $netTask.IsFaulted) {
             return $netTask.Result
         }
@@ -19,7 +19,14 @@ function Await-WinRT($WinRtTask, $ResultType) {
 
 [Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager, Windows.Media.Control, ContentType = WindowsRuntime] | Out-Null
 [Windows.Media.Control.GlobalSystemMediaTransportControlsSessionMediaProperties, Windows.Media.Control, ContentType = WindowsRuntime] | Out-Null
+[Windows.Storage.Streams.IRandomAccessStream, Windows.Storage.Streams, ContentType = WindowsRuntime] | Out-Null
+[Windows.Storage.Streams.IRandomAccessStreamWithContentType, Windows.Storage.Streams, ContentType = WindowsRuntime] | Out-Null
 [Windows.Storage.Streams.DataReader, Windows.Storage.Streams, ContentType = WindowsRuntime] | Out-Null
+
+$asStreamMethod = [System.IO.WindowsRuntimeStreamExtensions].GetMethod(
+    'AsStreamForRead',
+    [type[]]@([Windows.Storage.Streams.IRandomAccessStream])
+)
 
 $manager = Await-WinRT ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager]::RequestAsync()) ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager])
 
@@ -115,22 +122,37 @@ function Get-MediaSnapshot {
     if ($thumbKey -ne $script:lastThumbKey -or $script:lastThumbB64 -eq "") {
         $script:lastThumbKey = $thumbKey
         $script:lastThumbB64 = ""
-        if ($props -and $props.Thumbnail) {
+        if ($props -and $props.Thumbnail -and $null -ne $script:asStreamMethod) {
+            $stream = $null
+            $netStream = $null
+            $ms = $null
             try {
-                $stream = Await-WinRT ($props.Thumbnail.OpenReadAsync()) ([Windows.Storage.Streams.IRandomAccessStreamWithContentType])
-                if ($stream -and $stream.Size -gt 0 -and $stream.Size -lt 4194304) {
-                    $netStream = [System.IO.WindowsRuntimeStreamExtensions]::AsStreamForRead($stream.GetInputStreamAt(0))
-                    $ms = New-Object System.IO.MemoryStream
-                    $netStream.CopyTo($ms)
-                    $bytes = $ms.ToArray()
-                    if ($bytes.Length -gt 0) {
-                        $script:lastThumbB64 = [Convert]::ToBase64String($bytes)
+                $stream = Await-WinRT ($props.Thumbnail.OpenReadAsync()) ([Windows.Storage.Streams.IRandomAccessStreamWithContentType]) 3000
+                if ($null -ne $stream) {
+                    $netStream = $script:asStreamMethod.Invoke($null, @($stream))
+                    if ($null -ne $netStream) {
+                        if ($netStream.CanSeek -and $netStream.Position -ne 0) {
+                            $netStream.Position = 0
+                        }
+                        $ms = New-Object System.IO.MemoryStream
+                        $buf = New-Object byte[] 65536
+                        while ($ms.Length -lt 4194304) {
+                            $read = $netStream.Read($buf, 0, $buf.Length)
+                            if ($read -le 0) { break }
+                            $ms.Write($buf, 0, $read)
+                        }
+                        $bytes = $ms.ToArray()
+                        if ($bytes.Length -gt 0 -and $bytes.Length -lt 4194304) {
+                            $script:lastThumbB64 = [Convert]::ToBase64String($bytes)
+                        }
                     }
-                    $ms.Dispose()
-                    $netStream.Dispose()
-                    $stream.Dispose()
                 }
             } catch {}
+            finally {
+                if ($null -ne $ms) { try { $ms.Dispose() } catch {} }
+                if ($null -ne $netStream) { try { $netStream.Dispose() } catch {} }
+                if ($null -ne $stream) { try { $stream.Dispose() } catch {} }
+            }
         }
     }
 
