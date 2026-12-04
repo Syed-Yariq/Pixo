@@ -37,7 +37,6 @@ from PyQt6.QtGui import (
     QPixmap,
     QRadialGradient,
 )
-from PyQt6.QtMultimedia import QMediaDevices
 from PyQt6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -267,6 +266,8 @@ class NotchWindow(QWidget):
 
         self._clip_items: List[dict] = []
         self._ignore_next_clip = False
+        self._test_devices_loaded = False
+        self._vol_dev_loaded = False
 
         self._weather_temp = "--°"
         self._weather_desc = "Loading..."
@@ -1325,7 +1326,6 @@ class NotchWindow(QWidget):
         rl.addWidget(scroll, 1)
 
         root.addWidget(rcard, 2)
-        self._refresh_test_devices()
         self._refresh_mic_apps_ui()
         return w
 
@@ -1441,14 +1441,7 @@ class NotchWindow(QWidget):
 
         mh = QHBoxLayout()
         mh.setSpacing(6)
-        dev_name = "Default Speakers"
-        try:
-            out_dev = QMediaDevices.defaultAudioOutput()
-            if not out_dev.isNull():
-                dev_name = out_dev.description()
-        except Exception:
-            pass
-        self._vol_dev_lbl = QLabel(dev_name)
+        self._vol_dev_lbl = QLabel("Default Speakers")
         self._vol_dev_lbl.setStyleSheet("font-size: 11px; font-weight: 700;")
         self._vol_master_pct = QLabel("50%")
         self._vol_master_pct.setStyleSheet("font-size: 11px; font-weight: 700;")
@@ -1661,6 +1654,7 @@ class NotchWindow(QWidget):
 
         QTimer.singleShot(8000, self._retry_weather_if_needed)
         QTimer.singleShot(250, self._refresh_hw_controls)
+        QTimer.singleShot(500, self._trim_working_set)
         self._on_second_tick()
 
     def _retry_weather_if_needed(self) -> None:
@@ -1887,6 +1881,21 @@ class NotchWindow(QWidget):
         if target.isValid():
             self.setGeometry(target)
         self.update()
+        if self._mode in (self.MODE_HIDDEN, self.MODE_COMPACT, self.MODE_SLIM):
+            self._trim_working_set()
+
+    @staticmethod
+    def _trim_working_set() -> None:
+        if os.name != "nt":
+            return
+        try:
+            k32 = ctypes.WinDLL("kernel32")
+            psapi = ctypes.WinDLL("psapi")
+            k32.GetCurrentProcess.restype = ctypes.c_void_p
+            psapi.EmptyWorkingSet.argtypes = [ctypes.c_void_p]
+            psapi.EmptyWorkingSet(k32.GetCurrentProcess())
+        except Exception:
+            pass
 
     def _reposition(self, animate: bool = True) -> None:
         target = self._target_rect(self._mode)
@@ -2057,14 +2066,19 @@ class NotchWindow(QWidget):
             self._ai_svc.refresh_async()
         if index == self.TAB_VOLUME:
             self._refresh_volume_mixer()
-        if index == self.TAB_TEST and self._mode == self.MODE_EXPANDED:
-            self._dev_test.start_mic_monitor(self._cmb_mic_dev.currentData())
-            self._refresh_mic_apps_ui()
+        if index == self.TAB_TEST:
+            if not self._test_devices_loaded:
+                self._test_devices_loaded = True
+                self._refresh_test_devices()
+            if self._mode == self.MODE_EXPANDED:
+                self._dev_test.start_mic_monitor(self._cmb_mic_dev.currentData())
+                self._refresh_mic_apps_ui()
+            else:
+                self._dev_test.stop_mic_monitor()
         else:
             self._dev_test.stop_mic_monitor()
-            if index != self.TAB_TEST:
-                self._dev_test.stop_camera()
-                self._btn_cam_toggle.setText("Start Cam")
+            self._dev_test.stop_camera()
+            self._btn_cam_toggle.setText("Start Cam")
         self._update_tint_target()
 
     # ---------------- Drag & Drop Files ----------------
@@ -2622,7 +2636,15 @@ class NotchWindow(QWidget):
                 "pinned": False,
             },
         )
-        self._clip_items = sorted(self._clip_items, key=lambda x: not x["pinned"])[:25]
+        self._clip_items = sorted(self._clip_items, key=lambda x: not x["pinned"])[:15]
+        # Keep full-resolution QImage payloads only for the 4 most recent image clips
+        img_kept = 0
+        for it in self._clip_items:
+            if it.get("kind") == "image":
+                if img_kept < 4:
+                    img_kept += 1
+                else:
+                    it["image"] = None
         self._refresh_clipboard_ui()
 
     def _on_clipboard_changed(self) -> None:
@@ -2662,7 +2684,15 @@ class NotchWindow(QWidget):
                 "pinned": pinned,
             },
         )
-        self._clip_items = sorted(self._clip_items, key=lambda x: not x["pinned"])[:25]
+        self._clip_items = sorted(self._clip_items, key=lambda x: not x["pinned"])[:15]
+        # Keep full-resolution QImage payloads only for the 4 most recent image clips
+        img_kept = 0
+        for it in self._clip_items:
+            if it.get("kind") == "image":
+                if img_kept < 4:
+                    img_kept += 1
+                else:
+                    it["image"] = None
         self._refresh_clipboard_ui()
 
     def _copy_clip_item(self, item: dict) -> None:
@@ -2798,6 +2828,16 @@ class NotchWindow(QWidget):
             self._cap_vol.set_value(pct)
 
     def _refresh_volume_mixer(self) -> None:
+        if not self._vol_dev_loaded:
+            self._vol_dev_loaded = True
+            try:
+                from PyQt6.QtMultimedia import QMediaDevices
+
+                out_dev = QMediaDevices.defaultAudioOutput()
+                if not out_dev.isNull():
+                    self._vol_dev_lbl.setText(out_dev.description())
+            except Exception:
+                pass
         while self._mixer_lay.count() > 1:
             it = self._mixer_lay.takeAt(0)
             if it.widget():

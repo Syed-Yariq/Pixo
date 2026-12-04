@@ -10,10 +10,6 @@ import threading
 from pathlib import Path
 from typing import Callable, List, Optional
 
-from flask import Flask, abort, jsonify, request, send_file
-from werkzeug.serving import WSGIRequestHandler, make_server
-from werkzeug.utils import secure_filename
-
 from pixo.config import get_shelf_dir
 
 
@@ -134,6 +130,10 @@ class WifiShareServer:
     def start(self) -> str:
         if self._server is not None:
             return self.url
+
+        from flask import Flask, abort, jsonify, request, send_file
+        from werkzeug.serving import WSGIRequestHandler, make_server
+        from werkzeug.utils import secure_filename
 
         shelf_dir = get_shelf_dir()
         app = Flask("pixo_share")

@@ -8,18 +8,16 @@ import subprocess
 import threading
 import time
 from pathlib import Path
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
-import av
-import mss
-import numpy as np
-import win32clipboard
-from PIL import Image
 from PyQt6.QtCore import QObject, pyqtSignal
 from PyQt6.QtGui import QCursor, QImage
 from PyQt6.QtWidgets import QApplication
 
 from pixo.config import get_shelf_dir
+
+if TYPE_CHECKING:
+    from PIL import Image
 
 
 def _capture_dir(kind: str = "Screenshots") -> Path:
@@ -35,7 +33,6 @@ def _capture_dir(kind: str = "Screenshots") -> Path:
 
 class CaptureService(QObject):
     screenshot_saved = pyqtSignal(str)  # path
-    screenshot_image = pyqtSignal(QImage, str)  # image, path
     screenshot_image = pyqtSignal(QImage, str)  # image, label
     recording_started = pyqtSignal()
     recording_tick = pyqtSignal(int)  # elapsed seconds
@@ -64,6 +61,9 @@ class CaptureService(QObject):
 
     def capture_fullscreen(self, monitor_index: int = 0) -> None:
         try:
+            import mss
+            from PIL import Image
+
             with mss.mss() as sct:
                 mons = sct.monitors
                 idx = monitor_index + 1 if 1 <= monitor_index + 1 < len(mons) else 1
@@ -82,7 +82,9 @@ class CaptureService(QObject):
             self.error_occurred.emit(f"Screenshot failed: {exc}")
 
     @staticmethod
-    def _copy_pil_to_clipboard(img: Image.Image) -> QImage:
+    def _copy_pil_to_clipboard(img: "Image.Image") -> QImage:
+        import win32clipboard
+
         qimg = QImage(
             img.tobytes("raw", "RGB"),
             img.width,
@@ -145,6 +147,10 @@ class CaptureService(QObject):
         out_path = out_dir / f"Recording_{time.strftime('%Y%m%d_%H%M%S')}.mp4"
         container = None
         try:
+            import av
+            import mss
+            import numpy as np
+
             with mss.mss() as sct:
                 mons = sct.monitors
                 idx = monitor_index + 1 if 1 <= monitor_index + 1 < len(mons) else 1
@@ -202,6 +208,8 @@ class CaptureService(QObject):
     def pick_cursor_color(self) -> None:
         """Grab color under cursor and copy #RRGGBB to clipboard."""
         try:
+            import mss
+
             pos = QCursor.pos()
             with mss.mss() as sct:
                 raw = sct.grab({"left": pos.x(), "top": pos.y(), "width": 1, "height": 1})

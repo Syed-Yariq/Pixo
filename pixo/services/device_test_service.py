@@ -4,18 +4,20 @@ from __future__ import annotations
 
 import threading
 import time
-from typing import List, Optional, Tuple
+from typing import TYPE_CHECKING, List, Optional, Tuple
 
-import numpy as np
 from PyQt6.QtCore import QObject, pyqtSignal
 from PyQt6.QtGui import QImage
-from PyQt6.QtMultimedia import (
-    QCamera,
-    QMediaCaptureSession,
-    QMediaDevices,
-    QVideoFrame,
-    QVideoSink,
-)
+
+from pixo.services.audio_viz import PA_LOCK
+
+if TYPE_CHECKING:
+    from PyQt6.QtMultimedia import (
+        QCamera,
+        QMediaCaptureSession,
+        QVideoFrame,
+        QVideoSink,
+    )
 
 try:
     import pyaudiowpatch as pyaudio
@@ -54,35 +56,39 @@ class DeviceTestService(QObject):
         pa = None
         stream = None
         try:
+            import numpy as np
+
             self.test_status.emit(f"Playing {channel} audio test...")
-            pa = pyaudio.PyAudio()
-            rate = 44100
-            dur = 0.75
-            t = np.linspace(0, dur, int(rate * dur), endpoint=False, dtype=np.float32)
-            env = np.sin(np.pi * t / dur) ** 0.7
-            tone = (0.32 * np.sin(2 * np.pi * 523.25 * t) + 0.18 * np.sin(2 * np.pi * 783.99 * t)) * env
+            with PA_LOCK:
+                pa = pyaudio.PyAudio()
+                rate = 44100
+                dur = 0.75
+                t = np.linspace(0, dur, int(rate * dur), endpoint=False, dtype=np.float32)
+                env = np.sin(np.pi * t / dur) ** 0.7
+                tone = (0.32 * np.sin(2 * np.pi * 523.25 * t) + 0.18 * np.sin(2 * np.pi * 783.99 * t)) * env
 
-            left = tone if channel in ("left", "stereo") else np.zeros_like(tone)
-            right = tone if channel in ("right", "stereo") else np.zeros_like(tone)
-            stereo = np.column_stack((left, right)).astype(np.float32).tobytes()
+                left = tone if channel in ("left", "stereo") else np.zeros_like(tone)
+                right = tone if channel in ("right", "stereo") else np.zeros_like(tone)
+                stereo = np.column_stack((left, right)).astype(np.float32).tobytes()
 
-            stream = pa.open(format=pyaudio.paFloat32, channels=2, rate=rate, output=True)
+                stream = pa.open(format=pyaudio.paFloat32, channels=2, rate=rate, output=True)
             stream.write(stereo)
             self.test_status.emit(f"{channel.title()} test complete")
         except Exception as exc:
             self.test_status.emit(f"Audio test error: {exc}")
         finally:
-            try:
-                if stream is not None:
-                    stream.stop_stream()
-                    stream.close()
-            except Exception:
-                pass
-            try:
-                if pa is not None:
-                    pa.terminate()
-            except Exception:
-                pass
+            with PA_LOCK:
+                try:
+                    if stream is not None:
+                        stream.stop_stream()
+                        stream.close()
+                except Exception:
+                    pass
+                try:
+                    if pa is not None:
+                        pa.terminate()
+                except Exception:
+                    pass
 
     # ---------------- Microphone Live VU & 3s Echo Test ----------------
 
@@ -91,27 +97,28 @@ class DeviceTestService(QObject):
         if pyaudio is None:
             return out
         pa = None
-        try:
-            pa = pyaudio.PyAudio()
-            seen = set()
-            for idx in range(pa.get_device_count()):
-                info = pa.get_device_info_by_index(idx)
-                if (
-                    info.get("maxInputChannels", 0) > 0
-                    and not info.get("isLoopbackDevice", False)
-                ):
-                    name = str(info.get("name", f"Mic {idx}"))
-                    if name not in seen:
-                        seen.add(name)
-                        out.append((idx, name))
-        except Exception:
-            pass
-        finally:
+        with PA_LOCK:
             try:
-                if pa is not None:
-                    pa.terminate()
+                pa = pyaudio.PyAudio()
+                seen = set()
+                for idx in range(pa.get_device_count()):
+                    info = pa.get_device_info_by_index(idx)
+                    if (
+                        info.get("maxInputChannels", 0) > 0
+                        and not info.get("isLoopbackDevice", False)
+                    ):
+                        name = str(info.get("name", f"Mic {idx}"))
+                        if name not in seen:
+                            seen.add(name)
+                            out.append((idx, name))
             except Exception:
                 pass
+            finally:
+                try:
+                    if pa is not None:
+                        pa.terminate()
+                except Exception:
+                    pass
         return out
 
     def start_mic_monitor(self, device_index: Optional[int] = None) -> None:
@@ -134,24 +141,27 @@ class DeviceTestService(QObject):
         pa = None
         stream = None
         try:
-            pa = pyaudio.PyAudio()
-            idx = self._mic_device_index
-            if idx is None:
-                info = pa.get_default_input_device_info()
-                idx = int(info["index"])
-            else:
-                info = pa.get_device_info_by_index(idx)
-            rate = int(info.get("defaultSampleRate", 44100))
-            ch = max(1, min(2, int(info.get("maxInputChannels", 1))))
-            frames = 1024
-            stream = pa.open(
-                format=pyaudio.paInt16,
-                channels=ch,
-                rate=rate,
-                input=True,
-                input_device_index=idx,
-                frames_per_buffer=frames,
-            )
+            import numpy as np
+
+            with PA_LOCK:
+                pa = pyaudio.PyAudio()
+                idx = self._mic_device_index
+                if idx is None:
+                    info = pa.get_default_input_device_info()
+                    idx = int(info["index"])
+                else:
+                    info = pa.get_device_info_by_index(idx)
+                rate = int(info.get("defaultSampleRate", 44100))
+                ch = max(1, min(2, int(info.get("maxInputChannels", 1))))
+                frames = 1024
+                stream = pa.open(
+                    format=pyaudio.paInt16,
+                    channels=ch,
+                    rate=rate,
+                    input=True,
+                    input_device_index=idx,
+                    frames_per_buffer=frames,
+                )
             smooth = 0.0
             while self._mic_running:
                 raw = stream.read(frames, exception_on_overflow=False)
@@ -163,17 +173,18 @@ class DeviceTestService(QObject):
         except Exception:
             self.mic_level_updated.emit(0.0)
         finally:
-            try:
-                if stream is not None:
-                    stream.stop_stream()
-                    stream.close()
-            except Exception:
-                pass
-            try:
-                if pa is not None:
-                    pa.terminate()
-            except Exception:
-                pass
+            with PA_LOCK:
+                try:
+                    if stream is not None:
+                        stream.stop_stream()
+                        stream.close()
+                except Exception:
+                    pass
+                try:
+                    if pa is not None:
+                        pa.terminate()
+                except Exception:
+                    pass
 
     def record_and_playback_mic(self, device_index: Optional[int] = None) -> None:
         threading.Thread(
@@ -189,25 +200,28 @@ class DeviceTestService(QObject):
         in_stream = None
         out_stream = None
         try:
-            pa = pyaudio.PyAudio()
-            idx = device_index
-            if idx is None:
-                info = pa.get_default_input_device_info()
-                idx = int(info["index"])
-            else:
-                info = pa.get_device_info_by_index(idx)
-            rate = int(info.get("defaultSampleRate", 44100))
-            ch = 1
-            frames = 1024
-            chunks = []
-            in_stream = pa.open(
-                format=pyaudio.paInt16,
-                channels=ch,
-                rate=rate,
-                input=True,
-                input_device_index=idx,
-                frames_per_buffer=frames,
-            )
+            import numpy as np
+
+            with PA_LOCK:
+                pa = pyaudio.PyAudio()
+                idx = device_index
+                if idx is None:
+                    info = pa.get_default_input_device_info()
+                    idx = int(info["index"])
+                else:
+                    info = pa.get_device_info_by_index(idx)
+                rate = int(info.get("defaultSampleRate", 44100))
+                ch = 1
+                frames = 1024
+                chunks = []
+                in_stream = pa.open(
+                    format=pyaudio.paInt16,
+                    channels=ch,
+                    rate=rate,
+                    input=True,
+                    input_device_index=idx,
+                    frames_per_buffer=frames,
+                )
             self.test_status.emit("Recording mic (3s)... Speak now")
             total_chunks = int((rate * 3.0) / frames)
             for _ in range(total_chunks):
@@ -227,28 +241,38 @@ class DeviceTestService(QObject):
         except Exception as exc:
             self.test_status.emit(f"Mic test error: {exc}")
         finally:
-            for s in (in_stream, out_stream):
+            with PA_LOCK:
+                for s in (in_stream, out_stream):
+                    try:
+                        if s is not None:
+                            s.stop_stream()
+                            s.close()
+                    except Exception:
+                        pass
                 try:
-                    if s is not None:
-                        s.stop_stream()
-                        s.close()
+                    if pa is not None:
+                        pa.terminate()
                 except Exception:
                     pass
-            try:
-                if pa is not None:
-                    pa.terminate()
-            except Exception:
-                pass
             if was_monitoring:
                 self.start_mic_monitor(device_index)
 
     # ---------------- Camera Live Preview ----------------
 
     def list_cameras(self) -> List[str]:
+        from PyQt6.QtMultimedia import QMediaDevices
+
         return [c.description() for c in QMediaDevices.videoInputs()]
 
     def start_camera(self, cam_index: int = 0) -> None:
         self.stop_camera()
+        from PyQt6.QtMultimedia import (
+            QCamera,
+            QMediaCaptureSession,
+            QMediaDevices,
+            QVideoSink,
+        )
+
         cams = QMediaDevices.videoInputs()
         if not cams:
             self.camera_status.emit("No camera detected")
