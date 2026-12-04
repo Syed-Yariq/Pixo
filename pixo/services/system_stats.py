@@ -287,11 +287,7 @@ def _is_window_rect_fullscreen(
     mon_ltrb: Tuple[int, int, int, int],
     work_ltrb: Tuple[int, int, int, int],
 ) -> bool:
-    """Return True if a single window is fullscreen or maximized on its monitor.
-
-    Tiled / snapped multitasking windows covering part of the screen (even when
-    multiple snapped windows together fill 100% of the monitor) return False.
-    """
+    """Return True if a single window is fullscreen or maximized on its monitor."""
     rl, rt, rr, rb = rect_ltrb
     ml, mt, mr, mb = mon_ltrb
     wl, wt, wr, wb = work_ltrb
@@ -309,6 +305,57 @@ def _is_window_rect_fullscreen(
     if rw >= (ww - 12) and rh >= (wh - 12):
         return True
     return False
+
+
+def _is_desktop_covered(
+    rects_ltrb: List[Tuple[int, int, int, int]],
+    work_ltrb: Tuple[int, int, int, int],
+    threshold: float = 0.90,
+) -> bool:
+    """Return True if the union of visible windows covers >= threshold of the work area."""
+    wl, wt, wr, wb = work_ltrb
+    work_area = max(0, wr - wl) * max(0, wb - wt)
+    if work_area <= 0 or not rects_ltrb:
+        return False
+
+    clamped: List[Tuple[int, int, int, int]] = []
+    xs_set = set()
+    ys_set = set()
+    for rl, rt, rr, rb in rects_ltrb[:24]:
+        cl = max(wl, rl)
+        ct = max(wt, rt)
+        cr = min(wr, rr)
+        cb = min(wb, rb)
+        if cr - cl >= 100 and cb - ct >= 100:
+            clamped.append((cl, ct, cr, cb))
+            xs_set.add(cl)
+            xs_set.add(cr)
+            ys_set.add(ct)
+            ys_set.add(cb)
+    if not clamped:
+        return False
+
+    xs = sorted(xs_set)
+    ys = sorted(ys_set)
+    covered = 0
+    for i in range(len(xs) - 1):
+        x0, x1 = xs[i], xs[i + 1]
+        dx = x1 - x0
+        if dx <= 0:
+            continue
+        mx = (x0 + x1) * 0.5
+        for j in range(len(ys) - 1):
+            y0, y1 = ys[j], ys[j + 1]
+            dy = y1 - y0
+            if dy <= 0:
+                continue
+            my = (y0 + y1) * 0.5
+            for cl, ct, cr, cb in clamped:
+                if cl < mx < cr and ct < my < cb:
+                    covered += dx * dy
+                    break
+
+    return (covered / work_area) >= threshold
 
 
 class SystemMonitor:
@@ -593,7 +640,7 @@ class SystemMonitor:
         return round(down_kbps, 1), round(up_kbps, 1)
 
     def has_fullscreen_window(self, own_hwnd: int = 0) -> bool:
-        """Return True if any visible, unminimized window on Pixo's monitor is fullscreen/maximized."""
+        """Return True if any window is fullscreen/maximized or multitasking tiles cover the screen."""
         own_pid = os.getpid()
         if own_hwnd:
             target_mon = self._user32.MonitorFromWindow(own_hwnd, 2)
@@ -601,6 +648,8 @@ class SystemMonitor:
             target_mon = self._user32.MonitorFromPoint(wintypes.POINT(0, 0), 1)
 
         found = [False]
+        rects: List[Tuple[int, int, int, int]] = []
+        work_box: List[Optional[Tuple[int, int, int, int]]] = [None]
         WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
         cls_buf = ctypes.create_unicode_buffer(64)
         cloaked = ctypes.c_int(0)
@@ -656,21 +705,32 @@ class SystemMonitor:
                 return True
 
             mr, wr = mi.rcMonitor, mi.rcWork
+            work_ltrb = (wr.left, wr.top, wr.right, wr.bottom)
+            if work_box[0] is None:
+                work_box[0] = work_ltrb
+
+            rl, rt, rr, rb = rect.left, rect.top, rect.right, rect.bottom
             if _is_window_rect_fullscreen(
-                (rect.left, rect.top, rect.right, rect.bottom),
+                (rl, rt, rr, rb),
                 is_zoomed,
                 (mr.left, mr.top, mr.right, mr.bottom),
-                (wr.left, wr.top, wr.right, wr.bottom),
+                work_ltrb,
             ):
                 found[0] = True
                 return False
+            if (rr - rl) >= 200 and (rb - rt) >= 150:
+                rects.append((rl, rt, rr, rb))
             return True
 
         try:
             self._user32.EnumWindows(_cb, 0)
         except Exception:
             pass
-        return found[0]
+        if found[0]:
+            return True
+        if work_box[0] is not None and _is_desktop_covered(rects, work_box[0]):
+            return True
+        return False
 
     def is_fullscreen_foreground(self, own_hwnd: int = 0) -> bool:
         return self.has_fullscreen_window(own_hwnd)
