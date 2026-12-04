@@ -315,10 +315,8 @@ class NotchWindow(QWidget):
         self._connect_signals()
         self._start_services()
         self._switch_tab(self.TAB_WIDGETS)
-        if self.cfg.auto_hide_idle:
-            self._set_mode(self.MODE_HIDDEN, animate=False)
-        else:
-            self._reposition(animate=False)
+        self._stats.fullscreen_active = self._sys_mon.has_fullscreen_window(0)
+        self._set_mode(self._rest_mode(), animate=False)
 
     # ---------------- Window & Painting ----------------
 
@@ -1564,12 +1562,12 @@ class NotchWindow(QWidget):
         self._spn_ai_goal.valueChanged.connect(self._on_ai_goal_changed)
         form.addWidget(self._spn_ai_goal, 4, 1)
 
-        self._chk_autohide = QCheckBox("Hide notch into slim top lip when idle")
+        self._chk_autohide = QCheckBox("Auto-hide to top lip when an app is fullscreen")
         self._chk_autohide.setChecked(self.cfg.auto_hide_idle)
         self._chk_autohide.stateChanged.connect(self._on_toggles_changed)
         form.addWidget(self._chk_autohide, 5, 0, 1, 2)
 
-        self._chk_gaming = QCheckBox("Auto slim strip in fullscreen games")
+        self._chk_gaming = QCheckBox("Show CPU/RAM strip in fullscreen instead")
         self._chk_gaming.setChecked(self.cfg.auto_gaming_strip)
         self._chk_gaming.stateChanged.connect(self._on_toggles_changed)
         form.addWidget(self._chk_gaming, 6, 0, 1, 2)
@@ -1640,6 +1638,7 @@ class NotchWindow(QWidget):
         )
         self._stats_worker.stats_ready.connect(self._on_stats_ready)
         self._stats_worker.audio_changed.connect(self._on_audio_changed)
+        self._stats_worker.fullscreen_changed.connect(self._on_fullscreen_changed)
         self._stats_worker.start()
 
         self._tick_timer = QTimer(self)
@@ -1701,6 +1700,7 @@ class NotchWindow(QWidget):
     def _is_truly_idle(self) -> bool:
         return (
             self.cfg.auto_hide_idle
+            and self._stats.fullscreen_active
             and not self._timer_running
             and not self._capture.is_recording
             and not self._vol_hud_active
@@ -1710,12 +1710,17 @@ class NotchWindow(QWidget):
         )
 
     def _rest_mode(self) -> str:
-        if self._manual_slim or (self.cfg.auto_gaming_strip and self._stats.fullscreen_active):
+        if self._manual_slim:
             return self.MODE_SLIM
         if self._toast_pill_active:
             return self.MODE_TOAST
-        if self._is_truly_idle():
-            return self.MODE_HIDDEN
+        if self._timer_running or self._capture.is_recording or self._vol_hud_active or self._drag_hover:
+            return self.MODE_COMPACT
+        if self._stats.fullscreen_active:
+            if self.cfg.auto_hide_idle:
+                return self.MODE_HIDDEN
+            if self.cfg.auto_gaming_strip:
+                return self.MODE_SLIM
         return self.MODE_COMPACT
 
     def _target_rect(self, mode: str) -> QRect:
@@ -2079,8 +2084,9 @@ class NotchWindow(QWidget):
     def dragLeaveEvent(self, event) -> None:
         self._drag_hover = False
         self._refresh_pill()
-        if self._mode == self.MODE_COMPACT and self._is_truly_idle():
-            self._set_mode(self.MODE_HIDDEN)
+        want = self._rest_mode()
+        if self._mode != self.MODE_EXPANDED and want != self._mode:
+            self._set_mode(want)
         else:
             self._reposition(animate=True)
         self.update()
@@ -2167,12 +2173,10 @@ class NotchWindow(QWidget):
 
         now_active = info.active and bool(info.title)
         if now_active != was_active and self._mode in (self.MODE_COMPACT, self.MODE_HIDDEN):
-            if self._is_truly_idle():
-                if self._mode != self.MODE_HIDDEN:
-                    self._set_mode(self.MODE_HIDDEN)
-            elif now_active and self._mode == self.MODE_HIDDEN:
-                self._set_mode(self.MODE_COMPACT)
-            else:
+            want = self._rest_mode()
+            if want != self._mode:
+                self._set_mode(want)
+            elif self._mode == self.MODE_COMPACT:
                 self._reposition(animate=True)
         self._refresh_pill()
 
@@ -2199,6 +2203,14 @@ class NotchWindow(QWidget):
         now_str = time.strftime("%I:%M %p").lstrip("0")
         self._slim_clock.setText(now_str)
         self._refresh_pill(now_str)
+
+    def _on_fullscreen_changed(self, active: bool) -> None:
+        self._stats.fullscreen_active = active
+        if self._mode in (self.MODE_EXPANDED, self.MODE_TOAST) or self._manual_slim:
+            return
+        want = self._rest_mode()
+        if want != self._mode:
+            self._set_mode(want)
 
     def _on_stats_ready(self, stats: SystemStats, own_ram_mb: float) -> None:
         self._stats = stats
@@ -2250,11 +2262,9 @@ class NotchWindow(QWidget):
         self._slim_media.setText(self._media.title[:18] if self._media.active else "")
 
         if self._mode not in (self.MODE_EXPANDED, self.MODE_TOAST) and not self._manual_slim:
-            want_slim = self.cfg.auto_gaming_strip and self._stats.fullscreen_active
-            if want_slim and self._mode != self.MODE_SLIM:
-                self._set_mode(self.MODE_SLIM)
-            elif not want_slim and self._mode == self.MODE_SLIM:
-                self._set_mode(self._rest_mode())
+            want = self._rest_mode()
+            if want != self._mode:
+                self._set_mode(want)
 
     def _refresh_pill(self, now_str: Optional[str] = None) -> None:
         if self._drag_hover:
@@ -2771,8 +2781,9 @@ class NotchWindow(QWidget):
             self._vol_hud_active = False
             self._refresh_pill()
             if self._mode == self.MODE_COMPACT:
-                if self._is_truly_idle():
-                    self._set_mode(self.MODE_HIDDEN)
+                want = self._rest_mode()
+                if want != self._mode:
+                    self._set_mode(want)
                 else:
                     self._reposition(animate=True)
 

@@ -264,11 +264,62 @@ class SystemStats:
     mic_active_apps: List[str] = field(default_factory=list)
 
 
+_SHELL_WINDOW_CLASSES = frozenset({
+    "Progman",
+    "WorkerW",
+    "Shell_TrayWnd",
+    "Shell_SecondaryTrayWnd",
+    "Windows.UI.Core.CoreWindow",
+    "MultitaskingViewFrame",
+    "ForegroundStaging",
+    "ApplicationManager_DesktopShellWindow",
+    "TopLevelWindowForOverflowXamlIsland",
+    "Xaml_WindowedPopupClass",
+    "LivePreview",
+    "EdgeUiInputTopWndClass",
+    "DummyDWMListenerWindow",
+})
+
+
+def _is_window_rect_fullscreen(
+    rect_ltrb: Tuple[int, int, int, int],
+    is_zoomed: bool,
+    mon_ltrb: Tuple[int, int, int, int],
+    work_ltrb: Tuple[int, int, int, int],
+) -> bool:
+    """Return True if a single window is fullscreen or maximized on its monitor.
+
+    Tiled / snapped multitasking windows covering part of the screen (even when
+    multiple snapped windows together fill 100% of the monitor) return False.
+    """
+    rl, rt, rr, rb = rect_ltrb
+    ml, mt, mr, mb = mon_ltrb
+    wl, wt, wr, wb = work_ltrb
+    rw, rh = rr - rl, rb - rt
+    ww, wh = wr - wl, wb - wt
+    if rw < 480 or rh < 320 or ww <= 0 or wh <= 0:
+        return False
+    # 1) Exclusive / borderless fullscreen (F11, games, video players)
+    if rl <= ml + 2 and rt <= mt + 2 and rr >= mr - 2 and rb >= mb - 2:
+        return True
+    # 2) Standard maximized window filling the work area
+    if is_zoomed and rw >= int(ww * 0.90) and rh >= int(wh * 0.90):
+        return True
+    # 3) Single un-zoomed borderless window spanning essentially the entire work area
+    if rw >= (ww - 12) and rh >= (wh - 12):
+        return True
+    return False
+
+
 class SystemMonitor:
     def __init__(self) -> None:
         self._kernel32 = ctypes.windll.kernel32
         self._user32 = ctypes.windll.user32
         self._iphlpapi = ctypes.windll.iphlpapi
+        try:
+            self._dwmapi = ctypes.windll.dwmapi
+        except Exception:
+            self._dwmapi = None
         self._prev_cpu: Optional[Tuple[int, int, int]] = None
         self._prev_net: Optional[Tuple[int, int, float]] = None
         self._com_init = False
@@ -541,32 +592,88 @@ class SystemMonitor:
         up_kbps = max(0.0, (tx_total - ptx) / 1024.0 / dt)
         return round(down_kbps, 1), round(up_kbps, 1)
 
-    def is_fullscreen_foreground(self, own_hwnd: int = 0) -> bool:
-        hwnd = self._user32.GetForegroundWindow()
-        if not hwnd or hwnd == own_hwnd:
-            return False
-        cls_buf = ctypes.create_unicode_buffer(64)
-        self._user32.GetClassNameW(hwnd, cls_buf, 64)
-        cls_name = cls_buf.value
-        if cls_name in ("Progman", "WorkerW", "Shell_TrayWnd", "Windows.UI.Core.CoreWindow"):
-            return False
+    def has_fullscreen_window(self, own_hwnd: int = 0) -> bool:
+        """Return True if any visible, unminimized window on Pixo's monitor is fullscreen/maximized."""
+        own_pid = os.getpid()
+        if own_hwnd:
+            target_mon = self._user32.MonitorFromWindow(own_hwnd, 2)
+        else:
+            target_mon = self._user32.MonitorFromPoint(wintypes.POINT(0, 0), 1)
 
+        found = [False]
+        WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+        cls_buf = ctypes.create_unicode_buffer(64)
+        cloaked = ctypes.c_int(0)
+        pid = ctypes.c_uint(0)
         rect = wintypes.RECT()
-        if not self._user32.GetWindowRect(hwnd, byref(rect)):
-            return False
-        mon = self._user32.MonitorFromWindow(hwnd, 2)
         mi = MONITORINFO()
         mi.cbSize = sizeof(MONITORINFO)
-        if not self._user32.GetMonitorInfoW(mon, byref(mi)):
-            return False
-        mr = mi.rcMonitor
-        covers = (
-            rect.left <= mr.left
-            and rect.top <= mr.top
-            and rect.right >= mr.right
-            and rect.bottom >= mr.bottom
-        )
-        return covers and (rect.right - rect.left) >= 640 and (rect.bottom - rect.top) >= 480
+
+        @WNDENUMPROC
+        def _cb(hwnd, _lparam):
+            if own_hwnd and hwnd == own_hwnd:
+                return True
+            if not self._user32.IsWindowVisible(hwnd) or self._user32.IsIconic(hwnd):
+                return True
+
+            self._user32.GetWindowThreadProcessId(hwnd, byref(pid))
+            if pid.value == own_pid:
+                return True
+
+            if self._dwmapi is not None:
+                cloaked.value = 0
+                hr = self._dwmapi.DwmGetWindowAttribute(hwnd, 14, byref(cloaked), sizeof(cloaked))
+                if hr == 0 and cloaked.value != 0:
+                    return True
+
+            ex_style = self._user32.GetWindowLongW(hwnd, -20)
+            if ex_style & 0x00000080:  # WS_EX_TOOLWINDOW
+                return True
+            if (ex_style & 0x00080020) == 0x00080020:  # WS_EX_LAYERED | WS_EX_TRANSPARENT
+                return True
+
+            self._user32.GetClassNameW(hwnd, cls_buf, 64)
+            if cls_buf.value in _SHELL_WINDOW_CLASSES:
+                return True
+
+            win_mon = self._user32.MonitorFromWindow(hwnd, 0)
+            if not win_mon or (target_mon and win_mon != target_mon):
+                return True
+
+            is_zoomed = bool(self._user32.IsZoomed(hwnd))
+            if not is_zoomed and self._user32.GetWindowTextLengthW(hwnd) <= 0:
+                return True
+
+            got_rect = False
+            if self._dwmapi is not None:
+                hr = self._dwmapi.DwmGetWindowAttribute(hwnd, 9, byref(rect), sizeof(rect))
+                if hr == 0:
+                    got_rect = True
+            if not got_rect and not self._user32.GetWindowRect(hwnd, byref(rect)):
+                return True
+
+            if not self._user32.GetMonitorInfoW(win_mon, byref(mi)):
+                return True
+
+            mr, wr = mi.rcMonitor, mi.rcWork
+            if _is_window_rect_fullscreen(
+                (rect.left, rect.top, rect.right, rect.bottom),
+                is_zoomed,
+                (mr.left, mr.top, mr.right, mr.bottom),
+                (wr.left, wr.top, wr.right, wr.bottom),
+            ):
+                found[0] = True
+                return False
+            return True
+
+        try:
+            self._user32.EnumWindows(_cb, 0)
+        except Exception:
+            pass
+        return found[0]
+
+    def is_fullscreen_foreground(self, own_hwnd: int = 0) -> bool:
+        return self.has_fullscreen_window(own_hwnd)
 
     def sample(self, now: float, own_hwnd: int = 0, include_mic_apps: bool = False) -> SystemStats:
         stats = SystemStats()
@@ -932,6 +1039,7 @@ class StatsWorker(QThread):
 
     stats_ready = pyqtSignal(object, float)  # SystemStats, own_ram_mb
     audio_changed = pyqtSignal(int, bool)  # volume_pct, speaker_muted
+    fullscreen_changed = pyqtSignal(bool)
 
     def __init__(self, own_hwnd_fn, parent=None) -> None:
         super().__init__(parent)
@@ -947,6 +1055,8 @@ class StatsWorker(QThread):
         self._monitor = SystemMonitor()
         last_mic = 0.0
         last_full = 0.0
+        last_fs = 0.0
+        prev_fs: Optional[bool] = None
         prev_vol: Optional[int] = None
         prev_mute: Optional[bool] = None
         while self._running:
@@ -957,12 +1067,19 @@ class StatsWorker(QThread):
                     self.audio_changed.emit(vol, muted)
                 prev_vol, prev_mute = vol, muted
 
+                hwnd = self._own_hwnd_fn()
+                if (now_m - last_fs) >= 0.28:
+                    last_fs = now_m
+                    fs_now = self._monitor.has_fullscreen_window(hwnd)
+                    if prev_fs is None or fs_now != prev_fs:
+                        prev_fs = fs_now
+                        self.fullscreen_changed.emit(fs_now)
+
                 if (now_m - last_full) >= 0.9:
                     last_full = now_m
                     scan_mic = (now_m - last_mic) >= 2.0
                     if scan_mic:
                         last_mic = now_m
-                    hwnd = self._own_hwnd_fn()
                     stats = self._monitor.sample(now_m, hwnd, include_mic_apps=scan_mic)
                     ram_mb = get_own_ram_mb()
                     self.stats_ready.emit(stats, ram_mb)
