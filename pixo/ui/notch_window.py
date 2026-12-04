@@ -259,7 +259,6 @@ class NotchWindow(QWidget):
         self._bg_tint_strength = 0.0
         self._tint_target = -1.0
         self._wave_phase = 0.0
-        self._wave_buf = QImage(60, 36, QImage.Format.Format_ARGB32_Premultiplied)
 
         self._stats = SystemStats()
         self._prev_mic_apps: set[str] = set()
@@ -349,7 +348,7 @@ class NotchWindow(QWidget):
         self._tint_anim.valueChanged.connect(self._on_tint_step)
 
         self._wave_timer = QTimer(self)
-        self._wave_timer.setInterval(20)
+        self._wave_timer.setInterval(33)
         self._wave_timer.timeout.connect(self._on_wave_tick)
 
         self._collapse_timer = QTimer(self)
@@ -399,7 +398,7 @@ class NotchWindow(QWidget):
         if not (self._is_glass_theme() and self._media.active and self._media.is_playing and self._mode != self.MODE_HIDDEN):
             self._wave_timer.stop()
             return
-        self._wave_phase = (self._wave_phase + 0.065) % (math.tau * 8.0)
+        self._wave_phase = (self._wave_phase + 0.018) % (math.tau * 8.0)
         if not self._animating:
             self.update()
 
@@ -416,33 +415,47 @@ class NotchWindow(QWidget):
         elif self._wave_timer.isActive():
             self._wave_timer.stop()
 
-    def _render_glass_wave(self) -> QImage:
-        """Render a tiny blurred-contour liquid wave image for soft glass gradient blending."""
-        w, h = self._wave_buf.width(), self._wave_buf.height()
-        self._wave_buf.fill(Qt.GlobalColor.transparent)
-        wp = QPainter(self._wave_buf)
-        wp.setRenderHint(QPainter.RenderHint.Antialiasing)
-        wp.setPen(Qt.PenStyle.NoPen)
+    def _glass_wave_color(self) -> QColor:
+        """Return a deeper, richer version of the extracted album accent for glass waves."""
+        h, s, v, _ = self._media_accent.getHsvF()
+        h = max(0.0, h)
+        s = max(0.36, min(0.84, s))
+        if self._theme.is_light:
+            v = max(0.24, min(0.56, v * 0.78))
+        else:
+            v = max(0.18, min(0.46, v * 0.68))
+        return QColor.fromHsvF(h, s, v, 1.0)
 
-        acc = self._media_accent
-        r, g, b = acc.red(), acc.green(), acc.blue()
+    def _draw_glass_waves(self, p: QPainter, rect: QRectF, strength: float) -> None:
+        """Paint smooth full-resolution antialiased wave contours with feathered borders."""
+        p.setPen(Qt.PenStyle.NoPen)
+        col = self._glass_wave_color()
+        r, g, b = col.red(), col.green(), col.blue()
         dark = not self._theme.is_light
         ph = self._wave_phase
+        x0, y0, w, h = rect.left(), rect.top(), rect.width(), rect.height()
+        bot_y = rect.bottom()
 
-        # Two smooth overlapping liquid waves; shifted translucent passes feather the border
         waves = [
-            # (base_y, amp1, amp2, freq1, freq2, phase_off, peak_alpha, bot_alpha)
-            (h * 0.44, 3.0, 1.4, 1.25, 2.1, ph, 125 if dark else 88, 225 if dark else 150),
-            (h * 0.56, 2.6, 1.3, 1.55, 2.4, -ph * 1.32 + 1.8, 135 if dark else 95, 235 if dark else 165),
+            # (base_frac, amp1_frac, amp2_frac, f1, f2, phase_off, peak_alpha, bot_alpha)
+            (0.44, 0.065, 0.030, 1.15, 1.9, ph, 26 if dark else 16, 42 if dark else 26),
+            (0.58, 0.055, 0.028, 1.45, 2.2, -ph * 1.25 + 1.8, 30 if dark else 18, 48 if dark else 30),
         ]
-        for base_y, a1, a2, f1, f2, p_off, top_a, bot_a in waves:
-            for dy, layer_mul in ((-2.4, 0.28), (-0.8, 0.48), (1.4, 0.85)):
+        offsets = (-0.11, -0.075, -0.045, -0.02, 0.01, 0.045, 0.085)
+        steps = 24
+
+        for base_f, a1_f, a2_f, f1, f2, p_off, top_a, bot_a in waves:
+            base_y = y0 + h * base_f
+            a1 = max(2.0, h * a1_f)
+            a2 = max(1.0, h * a2_f)
+            for off_idx, off_f in enumerate(offsets):
+                dy = h * off_f
+                weight = (0.45 + 0.55 * (off_idx / max(1, len(offsets) - 1))) * strength
                 path = QPainterPath()
-                path.moveTo(0.0, float(h))
-                steps = 20
-                for s in range(steps + 1):
-                    nx = s / steps
-                    x = nx * w
+                path.moveTo(x0, bot_y)
+                for s_i in range(steps + 1):
+                    nx = s_i / steps
+                    x = x0 + nx * w
                     ang = nx * math.tau
                     y = (
                         base_y
@@ -450,20 +463,15 @@ class NotchWindow(QWidget):
                         + a1 * math.sin(ang * f1 + p_off)
                         + a2 * math.cos(ang * f2 - p_off * 0.7)
                     )
-                    if s == 0:
-                        path.lineTo(x, y)
-                    else:
-                        path.lineTo(x, y)
-                path.lineTo(float(w), float(h))
+                    path.lineTo(x, y)
+                path.lineTo(x0 + w, bot_y)
                 path.closeSubpath()
 
-                grad = QLinearGradient(0.0, max(0.0, base_y - 4.0), 0.0, float(h))
+                grad = QLinearGradient(0.0, max(y0, base_y + dy - a1 - a2), 0.0, bot_y)
                 grad.setColorAt(0.0, QColor(r, g, b, 0))
-                grad.setColorAt(0.35, QColor(r, g, b, int(top_a * layer_mul)))
-                grad.setColorAt(1.0, QColor(r, g, b, int(bot_a * layer_mul)))
-                wp.fillPath(path, QBrush(grad))
-        wp.end()
-        return self._wave_buf
+                grad.setColorAt(0.28, QColor(r, g, b, int(top_a * weight)))
+                grad.setColorAt(1.0, QColor(r, g, b, int(bot_a * weight)))
+                p.fillPath(path, QBrush(grad))
 
     def _is_glass_theme(self) -> bool:
         return self._theme.id in ("liquid_glass", "acrylic_frost")
@@ -540,11 +548,12 @@ class NotchWindow(QWidget):
 
         grad = QLinearGradient(0, rect.top(), 0, rect.bottom())
         if glass_tint:
-            mid_mix = (0.08 if self._theme.is_light else 0.12) * t
-            bot_mix = (0.20 if self._theme.is_light else 0.30) * t
+            wave_col = self._glass_wave_color()
+            mid_mix = (0.06 if self._theme.is_light else 0.10) * t
+            bot_mix = (0.22 if self._theme.is_light else 0.34) * t
             grad.setColorAt(0.0, QColor(*self._theme.bg_rgba))
-            grad.setColorAt(0.45, self._blend_rgba(self._theme.bg_rgba, self._media_accent, mid_mix))
-            grad.setColorAt(1.0, self._blend_rgba(self._theme.bg_secondary_rgba, self._media_accent, bot_mix))
+            grad.setColorAt(0.45, self._blend_rgba(self._theme.bg_rgba, wave_col, mid_mix))
+            grad.setColorAt(1.0, self._blend_rgba(self._theme.bg_secondary_rgba, wave_col, bot_mix))
         else:
             grad.setColorAt(0.0, QColor(*self._theme.bg_rgba))
             grad.setColorAt(1.0, QColor(*self._theme.bg_secondary_rgba))
@@ -553,7 +562,7 @@ class NotchWindow(QWidget):
         if self._drag_hover:
             pen = QPen(QColor(self._theme.accent), 2.0)
         elif glass_tint:
-            rim_col = self._blend_rgba(self._theme.border_rgba, self._media_accent, 0.50 * t)
+            rim_col = self._blend_rgba(self._theme.border_rgba, self._glass_wave_color(), 0.48 * t)
             pen = QPen(rim_col, 1.0)
         else:
             br, bg, bb, ba = self._theme.border_rgba
@@ -565,10 +574,7 @@ class NotchWindow(QWidget):
         if glass_tint:
             p.save()
             p.setClipPath(path)
-            p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
-            p.setOpacity(min(1.0, t))
-            wave_img = self._render_glass_wave()
-            p.drawImage(rect, wave_img)
+            self._draw_glass_waves(p, rect, min(1.0, t))
             p.restore()
         elif t > 0.01 and not self._theme.is_light:
             p.save()

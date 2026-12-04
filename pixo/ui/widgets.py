@@ -43,9 +43,9 @@ def extract_dominant_color(pix: QPixmap | None, fallback: str = "#818CF8") -> QC
     else:
         col = QColor(int(best_r / total_w), int(best_g / total_w), int(best_b / total_w))
     h, s, v, a = col.getHsvF()
-    # Ensure pleasant vividness and readability
-    s = max(0.38, min(0.85, s))
-    v = max(0.55, min(0.88, v))
+    # Keep rich moody depth while preserving clear hue
+    s = max(0.36, min(0.84, s))
+    v = max(0.30, min(0.68, v))
     col.setHsvF(max(0.0, h), s, v, 1.0)
     return col
 
