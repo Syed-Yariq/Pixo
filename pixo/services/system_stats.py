@@ -813,6 +813,10 @@ class SystemMonitor:
             self._dwmapi = ctypes.windll.dwmapi
         except Exception:
             self._dwmapi = None
+        try:
+            self._shell32 = ctypes.windll.shell32
+        except Exception:
+            self._shell32 = None
         self._adl = _AmdAdlReader()
         self._pdh = _PdhCounterReader()
         self._fps = _FpsSampler()
@@ -1211,13 +1215,22 @@ class SystemMonitor:
         if cls_buf.value in _SHELL_WINDOW_CLASSES:
             return False
 
-        win_mon = self._user32.MonitorFromWindow(hwnd, 0)
+        win_mon = self._user32.MonitorFromWindow(hwnd, 2)
         if own_hwnd:
             own_mon = self._user32.MonitorFromWindow(own_hwnd, 2)
             if own_mon and win_mon != own_mon:
                 return False
         if not win_mon:
             return False
+
+        # Exclusive Direct3D fullscreen (including stretched non-native resolutions)
+        if self._shell32 is not None:
+            try:
+                quns = ctypes.c_int(0)
+                if self._shell32.SHQueryUserNotificationState(byref(quns)) == 0 and quns.value == 3:
+                    return True
+            except Exception:
+                pass
 
         rect = wintypes.RECT()
         if not self._user32.GetWindowRect(hwnd, byref(rect)):
@@ -1228,10 +1241,10 @@ class SystemMonitor:
             return False
         mr = mi.rcMonitor
         return (
-            rect.left <= mr.left + 2
-            and rect.top <= mr.top + 2
-            and rect.right >= mr.right - 2
-            and rect.bottom >= mr.bottom - 2
+            rect.left <= mr.left + 4
+            and rect.top <= mr.top + 4
+            and rect.right >= mr.right - 4
+            and rect.bottom >= mr.bottom - 4
             and (rect.right - rect.left) >= 640
             and (rect.bottom - rect.top) >= 480
         )

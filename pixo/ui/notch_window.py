@@ -343,6 +343,20 @@ class NotchWindow(QWidget):
             and self._mode != self.MODE_EXPANDED
         )
 
+    def _ensure_topmost(self) -> None:
+        if os.name != "nt":
+            return
+        if not self.testAttribute(Qt.WidgetAttribute.WA_WState_Created) and not self.isVisible():
+            return
+        try:
+            hwnd = int(self.winId())
+            if not hwnd:
+                return
+            user32 = ctypes.WinDLL("user32", use_last_error=True)
+            user32.SetWindowPos(hwnd, -1, 0, 0, 0, 0, 0x0002 | 0x0001 | 0x0010)
+        except Exception:
+            pass
+
     def _set_win32_click_through(self, enabled: bool) -> None:
         if os.name != "nt":
             return
@@ -355,24 +369,24 @@ class NotchWindow(QWidget):
             user32 = ctypes.WinDLL("user32", use_last_error=True)
             GWL_EXSTYLE = -20
             WS_EX_TRANSPARENT = 0x00000020
+            WS_EX_NOACTIVATE = 0x08000000
             SWP_NOMOVE = 0x0002
             SWP_NOSIZE = 0x0001
             SWP_NOZORDER = 0x0004
             SWP_NOACTIVATE = 0x0010
             SWP_FRAMECHANGED = 0x0020
+            lock_flags = WS_EX_TRANSPARENT | WS_EX_NOACTIVATE
             style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
-            new_style = (style | WS_EX_TRANSPARENT) if enabled else (style & ~WS_EX_TRANSPARENT)
+            new_style = (style | lock_flags) if enabled else (style & ~lock_flags)
             if new_style != style:
                 user32.SetWindowLongW(hwnd, GWL_EXSTYLE, new_style)
-                user32.SetWindowPos(
-                    hwnd,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-                )
+                z_insert = -1 if enabled else 0
+                flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED
+                if not enabled:
+                    flags |= SWP_NOZORDER
+                user32.SetWindowPos(hwnd, z_insert, 0, 0, 0, 0, flags)
+            elif enabled:
+                self._ensure_topmost()
         except Exception:
             pass
 
@@ -2188,6 +2202,8 @@ class NotchWindow(QWidget):
         self.setMinimumSize(0, 0)
         if target.isValid():
             self.setGeometry(target)
+        if self._mode == self.MODE_SLIM or self._stats.game_fullscreen_active:
+            self._ensure_topmost()
         self.update()
         if self._mode in (self.MODE_HIDDEN, self.MODE_COMPACT, self.MODE_SLIM):
             self._trim_working_set()
@@ -2567,6 +2583,8 @@ class NotchWindow(QWidget):
             if want != self._mode:
                 self._set_mode(want)
         self._sync_click_through()
+        if active:
+            self._ensure_topmost()
 
     def _on_stats_ready(self, stats: SystemStats, own_ram_mb: float) -> None:
         self._stats = stats
@@ -2633,6 +2651,8 @@ class NotchWindow(QWidget):
             f"GPU {self._stats.gpu_temp_c:.0f}°C" if self._stats.gpu_temp_c is not None else "GPU --°C"
         )
         self._sync_click_through()
+        if (self._stats.game_fullscreen_active or self._mode == self.MODE_SLIM) and self._mode != self.MODE_EXPANDED:
+            self._ensure_topmost()
 
         if self._mode not in (self.MODE_EXPANDED, self.MODE_TOAST) and not self._manual_slim:
             want = self._rest_mode()
