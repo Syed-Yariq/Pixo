@@ -785,8 +785,8 @@ class NotchWindow(QWidget):
         self._slim_w = QWidget()
         self._slim_w.setVisible(False)
         s_lay = QHBoxLayout(self._slim_w)
-        s_lay.setContentsMargins(10, 0, 10, 0)
-        s_lay.setSpacing(8)
+        s_lay.setContentsMargins(4, 0, 4, 0)
+        s_lay.setSpacing(6)
 
         self._slim_cpu = QLabel("CPU --%")
         self._slim_ram = QLabel("RAM --%")
@@ -806,16 +806,17 @@ class NotchWindow(QWidget):
             self._slim_clock,
             self._slim_empty,
         ):
-            lbl.setStyleSheet("font-size: 10px; font-weight: 700;")
+            lbl.setStyleSheet("font-size: 9px; font-weight: 700;")
+        s_lay.addStretch(1)
         s_lay.addWidget(self._slim_cpu)
         s_lay.addWidget(self._slim_ram)
         s_lay.addWidget(self._slim_gpu)
         s_lay.addWidget(self._slim_fps)
         s_lay.addWidget(self._slim_cpu_temp)
         s_lay.addWidget(self._slim_gpu_temp)
-        s_lay.addStretch()
         s_lay.addWidget(self._slim_empty)
         s_lay.addWidget(self._slim_clock)
+        s_lay.addStretch(1)
         self._root.addWidget(self._slim_w)
 
         # 2b. Notification Toast Pill Widget (Image 2 style)
@@ -2015,19 +2016,21 @@ class NotchWindow(QWidget):
         self._slim_empty.setVisible(not any_on)
 
     def _perf_overlay_width(self) -> int:
-        items = [
-            (self.cfg.perf_show_cpu, 58),
-            (self.cfg.perf_show_ram, 58),
-            (self.cfg.perf_show_gpu, 58),
-            (self.cfg.perf_show_fps, 100),
-            (self.cfg.perf_show_cpu_temp, 62),
-            (self.cfg.perf_show_gpu_temp, 62),
-            (self.cfg.perf_show_clock, 40),
+        pairs = [
+            (self.cfg.perf_show_cpu, self._slim_cpu),
+            (self.cfg.perf_show_ram, self._slim_ram),
+            (self.cfg.perf_show_gpu, self._slim_gpu),
+            (self.cfg.perf_show_fps, self._slim_fps),
+            (self.cfg.perf_show_cpu_temp, self._slim_cpu_temp),
+            (self.cfg.perf_show_gpu_temp, self._slim_gpu_temp),
+            (self.cfg.perf_show_clock, self._slim_clock),
         ]
-        widths = [w for on, w in items if on]
-        if not widths:
-            return 140
-        return max(140, sum(widths) + 8 * max(0, len(widths) - 1) + 40)
+        active = [lbl for on, lbl in pairs if on]
+        if not active:
+            active = [self._slim_empty]
+        content_w = sum(max(12, lbl.sizeHint().width()) for lbl in active)
+        spacing_w = 6 * max(0, len(active) - 1)
+        return max(74, content_w + spacing_w + 32)
 
     def _target_rect(self, mode: str) -> QRect:
         screens = QGuiApplication.screens()
@@ -2045,7 +2048,7 @@ class NotchWindow(QWidget):
             w = self.cfg.expanded_width
             h = 166 if self._current_tab == self.TAB_MEDIA else self.cfg.expanded_height
         elif mode == self.MODE_SLIM:
-            w, h = self._perf_overlay_width(), 28
+            w, h = self._perf_overlay_width(), 23
         else:
             if self._vol_hud_active:
                 w = 216
@@ -2108,6 +2111,8 @@ class NotchWindow(QWidget):
         self._exp_w.setVisible(mode == self.MODE_EXPANDED)
         if mode == self.MODE_HIDDEN:
             self._root.setContentsMargins(0, 0, 0, 0)
+        elif mode == self.MODE_SLIM:
+            self._root.setContentsMargins(7, 2, 7, 2)
         else:
             self._root.setContentsMargins(8, 3, 8, 5)
         self._root.activate()
@@ -2658,6 +2663,9 @@ class NotchWindow(QWidget):
             want = self._rest_mode()
             if want != self._mode:
                 self._set_mode(want)
+        if self._mode == self.MODE_SLIM and not self._animating:
+            if abs(self._perf_overlay_width() - self.width()) > 6:
+                self._reposition(animate=False)
 
     def _refresh_pill(self, now_str: Optional[str] = None) -> None:
         if self._drag_hover:
