@@ -414,6 +414,7 @@ class _AdlActivity(Structure):
 
 
 class _DwmTimingInfo(Structure):
+    _pack_ = 1
     _fields_ = [
         ("cbSize", wintypes.UINT),
         ("rateRefreshNum", wintypes.UINT),
@@ -467,7 +468,11 @@ class _AmdAdlReader:
         self._adl = None
         self._ctx = None
         self._adapters: List[int] = []
-        self._keep_alive: List[object] = []
+        self._alloc_cb = None
+        self._alloc_bufs: List[object] = []
+        self._fm_adapter: Optional[int] = None
+        self._fm_vidpn: int = 0
+        self._fm_probed: bool = False
         self._failed = False
 
     def _ensure(self) -> bool:
@@ -481,13 +486,11 @@ class _AmdAdlReader:
 
             def _malloc(sz: int):
                 buf = (ctypes.c_ubyte * max(1, int(sz)))()
-                self._keep_alive.append(buf)
-                if len(self._keep_alive) > 32:
-                    self._keep_alive = self._keep_alive[-16:]
+                self._alloc_bufs.append(buf)
                 return ctypes.addressof(buf)
 
             cb = ALLOC(_malloc)
-            self._keep_alive.append(cb)
+            self._alloc_cb = cb
             ctx = ctypes.c_void_p()
             if adl.ADL2_Main_Control_Create(cb, 1, byref(ctx)) != 0 or not ctx.value:
                 self._failed = True
@@ -580,14 +583,91 @@ class _AmdAdlReader:
 
         return gpu_pct, gpu_temp, (cpu_temp if cpu_temp is not None else soc_temp)
 
+    def _init_frame_metrics(self) -> None:
+        if self._fm_probed or not self._ensure():
+            return
+        self._fm_probed = True
+        required = (
+            "ADL2_Adapter_FrameMetrics_Caps",
+            "ADL2_Adapter_FrameMetrics_Start",
+            "ADL2_Adapter_FrameMetrics_Get",
+        )
+        if not all(hasattr(self._adl, fn) for fn in required):
+            return
+
+        # Order discrete GPU (EDGE temp sensor 8 supported) ahead of iGPU
+        discrete: List[int] = []
+        other: List[int] = []
+        pm = _AdlPmLogOutput()
+        has_pm = hasattr(self._adl, "ADL2_New_QueryPMLogData_Get")
+        for idx in self._adapters:
+            is_dgpu = False
+            if has_pm:
+                pm.size = sizeof(_AdlPmLogOutput)
+                try:
+                    if self._adl.ADL2_New_QueryPMLogData_Get(self._ctx, idx, byref(pm)) == 0:
+                        is_dgpu = bool(pm.sensors[8].supported)
+                except Exception:
+                    pass
+            (discrete if is_dgpu else other).append(idx)
+        candidates = discrete + list(reversed(other))
+
+        for idx in candidates:
+            try:
+                sup = ctypes.c_int(0)
+                if self._adl.ADL2_Adapter_FrameMetrics_Caps(self._ctx, idx, byref(sup)) != 0 or not sup.value:
+                    continue
+                if self._adl.ADL2_Adapter_FrameMetrics_Start(self._ctx, idx, 0) != 0:
+                    continue
+                fps_f = ctypes.c_float(-1.0)
+                rc = self._adl.ADL2_Adapter_FrameMetrics_Get(self._ctx, idx, 0, byref(fps_f))
+                if rc == 0 and fps_f.value >= 0.0:
+                    self._fm_adapter = idx
+                    self._fm_vidpn = 0
+                    return
+                if hasattr(self._adl, "ADL2_Adapter_FrameMetrics_Stop"):
+                    self._adl.ADL2_Adapter_FrameMetrics_Stop(self._ctx, idx, 0)
+            except Exception:
+                pass
+
+    def sample_fps(self) -> Optional[float]:
+        """Return live GPU driver FPS via AMD ADL FrameMetrics, or None if unavailable."""
+        if not self._ensure():
+            return None
+        if not self._fm_probed:
+            self._init_frame_metrics()
+        if self._fm_adapter is None:
+            return None
+        try:
+            fps_f = ctypes.c_float(-1.0)
+            rc = self._adl.ADL2_Adapter_FrameMetrics_Get(
+                self._ctx, self._fm_adapter, self._fm_vidpn, byref(fps_f)
+            )
+            if rc != 0:
+                sup = ctypes.c_int(0)
+                self._adl.ADL2_Adapter_FrameMetrics_Caps(self._ctx, self._fm_adapter, byref(sup))
+                self._adl.ADL2_Adapter_FrameMetrics_Start(self._ctx, self._fm_adapter, self._fm_vidpn)
+                return None
+            return float(fps_f.value) if fps_f.value >= 0.0 else None
+        except Exception:
+            return None
+
     def close(self) -> None:
         if self._adl is not None and self._ctx is not None:
+            if self._fm_adapter is not None and hasattr(self._adl, "ADL2_Adapter_FrameMetrics_Stop"):
+                try:
+                    self._adl.ADL2_Adapter_FrameMetrics_Stop(self._ctx, self._fm_adapter, self._fm_vidpn)
+                except Exception:
+                    pass
             try:
                 self._adl.ADL2_Main_Control_Destroy(self._ctx)
             except Exception:
                 pass
+        self._fm_adapter = None
+        self._fm_probed = False
         self._ctx = None
-        self._keep_alive.clear()
+        self._alloc_cb = None
+        self._alloc_bufs.clear()
 
 
 class _PdhCounterReader:
@@ -736,9 +816,12 @@ def _read_nvml_stats() -> Tuple[Optional[int], Optional[int]]:
 
 
 class _FpsSampler:
-    """Estimate live FPS & frametime via RTSS shared memory (if running) or DWM composition delta."""
+    """Read live FPS & frametime via RTSS shared memory, AMD ADL FrameMetrics, or DWM timing."""
 
-    def __init__(self) -> None:
+    def __init__(self, adl: Optional[_AmdAdlReader] = None) -> None:
+        self._adl = adl
+        self._kernel32 = ctypes.windll.kernel32
+        self._kernel32.OpenFileMappingW.restype = wintypes.HANDLE
         self._dwmapi = None
         try:
             self._dwmapi = ctypes.WinDLL("dwmapi.dll")
@@ -749,45 +832,60 @@ class _FpsSampler:
 
     def sample(self, fg_pid: int) -> Tuple[Optional[float], Optional[float]]:
         # 1) RTSS Shared Memory (exact per-game FPS & frametime when Afterburner/RTSS is running)
+        h_map = None
         try:
-            mm = mmap.mmap(-1, 65536, tagname="RTSSSharedMemoryV2", access=mmap.ACCESS_READ)
-            try:
-                sig, ver, entry_sz, entry_off, entry_cnt = struct.unpack_from("<4sIIII", mm, 0)
-                if sig == b"RTSS" and entry_sz >= 300 and entry_cnt <= 256:
-                    best_fps: Optional[float] = None
-                    best_ft: Optional[float] = None
-                    for i in range(entry_cnt):
-                        base = entry_off + i * entry_sz
-                        if base + 304 > len(mm):
-                            break
-                        pid = struct.unpack_from("<I", mm, base)[0]
-                        if pid == 0:
-                            continue
-                        # dwTime0, dwTime1, dwFrames, dwFrameTime sit right after dwProcessID(4)+szName(260)+dwFlags(4)
-                        t0, t1, frames, ft_us = struct.unpack_from("<IIII", mm, base + 268)
-                        dt_ms = t1 - t0
-                        if dt_ms > 0 and frames > 0:
-                            fps = (frames * 1000.0) / dt_ms
-                            ft_ms = (ft_us / 1000.0) if ft_us > 0 else (1000.0 / max(1.0, fps))
-                            if pid == fg_pid:
-                                return round(fps, 1), round(ft_ms, 1)
-                            if best_fps is None:
-                                best_fps, best_ft = round(fps, 1), round(ft_ms, 1)
-                    if best_fps is not None:
-                        return best_fps, best_ft
-            finally:
-                mm.close()
+            h_map = self._kernel32.OpenFileMappingW(0x0004, False, "RTSSSharedMemoryV2")
+            if h_map:
+                mm = mmap.mmap(-1, 65536, tagname="RTSSSharedMemoryV2", access=mmap.ACCESS_READ)
+                try:
+                    sig, ver, entry_sz, entry_off, entry_cnt = struct.unpack_from("<4sIIII", mm, 0)
+                    if sig == b"RTSS" and entry_sz >= 300 and entry_cnt <= 256:
+                        best_fps: Optional[float] = None
+                        best_ft: Optional[float] = None
+                        for i in range(entry_cnt):
+                            base = entry_off + i * entry_sz
+                            if base + 304 > len(mm):
+                                break
+                            pid = struct.unpack_from("<I", mm, base)[0]
+                            if pid == 0:
+                                continue
+                            # dwTime0, dwTime1, dwFrames, dwFrameTime sit right after dwProcessID(4)+szName(260)+dwFlags(4)
+                            t0, t1, frames, ft_us = struct.unpack_from("<IIII", mm, base + 268)
+                            dt_ms = t1 - t0
+                            if dt_ms > 0 and frames > 0:
+                                fps = (frames * 1000.0) / dt_ms
+                                ft_ms = (ft_us / 1000.0) if ft_us > 0 else (1000.0 / max(1.0, fps))
+                                if pid == fg_pid:
+                                    return round(fps, 1), round(ft_ms, 1)
+                                if best_fps is None:
+                                    best_fps, best_ft = round(fps, 1), round(ft_ms, 1)
+                        if best_fps is not None:
+                            return best_fps, best_ft
+                finally:
+                    mm.close()
         except Exception:
             pass
+        finally:
+            if h_map:
+                try:
+                    self._kernel32.CloseHandle(h_map)
+                except Exception:
+                    pass
 
-        # 2) DWM composition frame timing delta (windowed / borderless compose cadence)
+        # 2) AMD Driver FrameMetrics (real kernel-measured FPS without RTSS/admin)
+        if self._adl is not None:
+            adl_fps = self._adl.sample_fps()
+            if adl_fps is not None and adl_fps > 0.0:
+                return round(adl_fps, 1), round(1000.0 / max(1.0, adl_fps), 1)
+
+        # 3) DWM composition frame timing delta (windowed / borderless compose cadence)
         if self._dwmapi is not None:
             try:
                 ti = _DwmTimingInfo()
                 ti.cbSize = sizeof(_DwmTimingInfo)
                 if self._dwmapi.DwmGetCompositionTimingInfo(None, byref(ti)) == 0:
                     now = time.monotonic()
-                    frames = int(ti.cFramesDisplayed)
+                    frames = int(ti.cFrame)
                     if self._prev_frames is not None and (now - self._prev_t) > 0.2:
                         df = frames - self._prev_frames
                         dt = now - self._prev_t
@@ -819,7 +917,7 @@ class SystemMonitor:
             self._shell32 = None
         self._adl = _AmdAdlReader()
         self._pdh = _PdhCounterReader()
-        self._fps = _FpsSampler()
+        self._fps = _FpsSampler(self._adl)
         self._prev_cpu: Optional[Tuple[int, int, int]] = None
         self._prev_net: Optional[Tuple[int, int, float]] = None
         self._com_init = False
@@ -1665,6 +1763,7 @@ class StatsWorker(QThread):
 
     def run(self) -> None:
         self._monitor = SystemMonitor()
+        self._monitor._adl._init_frame_metrics()
         last_mic = 0.0
         last_full = 0.0
         last_fs = 0.0
