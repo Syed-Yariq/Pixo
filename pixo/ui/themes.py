@@ -122,23 +122,28 @@ def build_stylesheet(t: NotchTheme) -> str:
         color: {t.text_primary};
         font-family: "Segoe UI Variable", "Segoe UI", sans-serif;
         font-size: 12px;
+        font-weight: 700;
         background: transparent;
+    }}
+    QLabel {{
+        font-weight: 700;
     }}
     QLabel#muted {{
         color: {t.text_secondary};
+        font-weight: 600;
     }}
     QLabel#title {{
         font-size: 13px;
-        font-weight: 600;
+        font-weight: 700;
         color: {t.text_primary};
     }}
     QPushButton {{
         background: {t.card_bg};
         color: {t.text_primary};
         border: 1px solid rgba(255, 255, 255, 0.08);
-        border-radius: 9px;
+        border-radius: 10px;
         padding: 5px 10px;
-        font-weight: 600;
+        font-weight: 700;
     }}
     QPushButton:hover {{
         background: {t.card_hover};
@@ -180,9 +185,10 @@ def build_stylesheet(t: NotchTheme) -> str:
     QPushButton#tileBtn {{
         background: {t.card_bg};
         border: 1px solid rgba(255, 255, 255, 0.06);
-        border-radius: 13px;
+        border-radius: 15px;
         padding: 8px 10px;
         text-align: left;
+        font-weight: 700;
     }}
     QPushButton#tileBtn:hover {{
         background: {t.card_hover};
@@ -193,15 +199,16 @@ def build_stylesheet(t: NotchTheme) -> str:
     }}
     QFrame#card {{
         background: {t.card_bg};
-        border-radius: 14px;
+        border-radius: 16px;
         border: 1px solid rgba(255, 255, 255, 0.07);
     }}
     QLineEdit, QTextEdit, QComboBox, QSpinBox {{
         background: {input_bg};
         color: {t.text_primary};
         border: 1px solid rgba(148, 163, 184, 0.25);
-        border-radius: 8px;
+        border-radius: 9px;
         padding: 4px 8px;
+        font-weight: 600;
     }}
     QComboBox QAbstractItemView {{
         background: #181B24;

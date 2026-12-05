@@ -30,6 +30,7 @@ from PyQt6.QtGui import (
     QCursor,
     QDragEnterEvent,
     QDropEvent,
+    QFont,
     QGuiApplication,
     QImage,
     QLinearGradient,
@@ -336,6 +337,11 @@ class NotchWindow(QWidget):
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setAcceptDrops(True)
+        font = QFont("Segoe UI Variable", 9, QFont.Weight.Bold)
+        font.setStyleStrategy(QFont.StyleStrategy.PreferAntialias)
+        self.setFont(font)
+        if app := QApplication.instance():
+            app.setFont(font)
 
         self._anim_timer = QTimer(self)
         self._anim_timer.setTimerType(Qt.TimerType.PreciseTimer)
@@ -570,10 +576,24 @@ class NotchWindow(QWidget):
         p.setPen(pen)
         p.drawPath(path)
 
-        # Soft-bordered liquid glass wave OR album radial glow
+        # Soft-bordered liquid glass wave + diffused cover glow
         if glass_tint:
             p.save()
             p.setClipPath(path)
+            cx = rect.left() + rect.width() * 0.24
+            cy = rect.top() + rect.height() * 0.48
+            rad = rect.width() * 0.68
+            rg = QRadialGradient(QPointF(cx, cy), rad)
+            gcol = self._glass_wave_color()
+            c0 = QColor(gcol)
+            c0.setAlpha(int((55 if self._theme.is_light else 95) * t))
+            c1 = QColor(gcol)
+            c1.setAlpha(int((18 if self._theme.is_light else 32) * t))
+            c2 = QColor(0, 0, 0, 0)
+            rg.setColorAt(0.0, c0)
+            rg.setColorAt(0.55, c1)
+            rg.setColorAt(1.0, c2)
+            p.fillRect(rect, rg)
             self._draw_glass_waves(p, rect, min(1.0, t))
             p.restore()
         elif t > 0.01 and not self._theme.is_light:
@@ -659,14 +679,14 @@ class NotchWindow(QWidget):
         c_lay.addWidget(self._pill_pet)
 
         self._pill_art = QLabel()
-        self._pill_art.setFixedSize(18, 18)
+        self._pill_art.setFixedSize(20, 20)
         self._pill_art.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._pill_art.setVisible(False)
         c_lay.addWidget(self._pill_art)
 
         self._pill_title = QLabel("12:00")
         self._pill_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._pill_title.setStyleSheet("font-weight: 600; font-size: 11px;")
+        self._pill_title.setStyleSheet("font-weight: 700; font-size: 11px;")
         c_lay.addWidget(self._pill_title, 1)
 
         self._pill_rec_lbl = QLabel("")
@@ -759,17 +779,17 @@ class NotchWindow(QWidget):
 
         self._root.addWidget(self._toast_pill_w)
 
-        # 3. Expanded Hub Widget (fixed inner size prevents layout reflow stutter)
+        # 3. Expanded Hub Widget (fixed per-mode size prevents layout reflow stutter)
         self._exp_w = QWidget()
-        self._exp_w.setFixedSize(self.cfg.expanded_width - 16, self.cfg.expanded_height - 10)
+        self._exp_w.setFixedSize(self.cfg.expanded_width - 16, self.cfg.expanded_height - 8)
         self._exp_w.setVisible(False)
         e_lay = QVBoxLayout(self._exp_w)
-        e_lay.setContentsMargins(3, 2, 3, 3)
-        e_lay.setSpacing(5)
+        e_lay.setContentsMargins(4, 2, 4, 3)
+        e_lay.setSpacing(4)
 
         # Clean Icon Navigation Header
         nav = QHBoxLayout()
-        nav.setContentsMargins(3, 0, 3, 0)
+        nav.setContentsMargins(6, 0, 6, 0)
         nav.setSpacing(1)
 
         self._hdr_dot = QLabel()
@@ -858,38 +878,38 @@ class NotchWindow(QWidget):
     def _build_media_tab(self) -> QWidget:
         w = QWidget()
         lay = QVBoxLayout(w)
-        lay.setContentsMargins(10, 6, 10, 6)
-        lay.setSpacing(10)
+        lay.setContentsMargins(8, 2, 8, 2)
+        lay.setSpacing(6)
 
         # Top row: Art (+ source badge) | Title & Artist | Prev/Play/Next
         top = QHBoxLayout()
-        top.setSpacing(12)
+        top.setSpacing(11)
 
         art_wrap = QWidget()
-        art_wrap.setFixedSize(70, 70)
+        art_wrap.setFixedSize(62, 62)
         self._m_art = QLabel("♪", art_wrap)
-        self._m_art.setGeometry(0, 0, 66, 66)
+        self._m_art.setGeometry(0, 0, 58, 58)
         self._m_art.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._m_art.setStyleSheet(
-            "background: rgba(255,255,255,0.10); border-radius: 14px; font-size: 26px;"
+            "background: rgba(255,255,255,0.10); border-radius: 14px; font-size: 24px;"
         )
         self._m_app_badge = QLabel("♪", art_wrap)
-        self._m_app_badge.setGeometry(46, 46, 22, 22)
+        self._m_app_badge.setGeometry(40, 40, 20, 20)
         self._m_app_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._m_app_badge.setStyleSheet(
             "background: #111318; color: #FFFFFF; border: 2px solid #0B0C10; "
-            "border-radius: 11px; font-size: 9px; font-weight: 800;"
+            "border-radius: 10px; font-size: 9px; font-weight: 800;"
         )
         top.addWidget(art_wrap)
 
         meta = QVBoxLayout()
-        meta.setSpacing(3)
+        meta.setSpacing(2)
         meta.setAlignment(Qt.AlignmentFlag.AlignVCenter)
         self._m_title = QLabel("Nothing Playing")
         self._m_title.setStyleSheet("font-size: 14px; font-weight: 700;")
         self._m_artist = QLabel("Play music in Spotify or browser")
         self._m_artist.setObjectName("muted")
-        self._m_artist.setStyleSheet("font-size: 11px;")
+        self._m_artist.setStyleSheet("font-size: 11px; font-weight: 700;")
         meta.addWidget(self._m_title)
         meta.addWidget(self._m_artist)
         top.addLayout(meta, 1)
@@ -1858,25 +1878,30 @@ class NotchWindow(QWidget):
         elif mode == self.MODE_TOAST:
             w, h = 310, 54
         elif mode == self.MODE_EXPANDED:
-            w, h = self.cfg.expanded_width, self.cfg.expanded_height
+            w = self.cfg.expanded_width
+            h = 166 if self._current_tab == self.TAB_MEDIA else self.cfg.expanded_height
         elif mode == self.MODE_SLIM:
             w, h = 340, 26
         else:
             if self._vol_hud_active:
                 w = 216
+                h = self.cfg.compact_height
             elif self._capture.is_recording:
                 w = 196
+                h = self.cfg.compact_height
             elif self._media.active and self._media.title:
-                w = 248
+                w = 228
+                h = 34
             elif self._timer_running:
                 w = 190
+                h = self.cfg.compact_height
             else:
                 w = self.cfg.compact_width
                 if self._stats.mic_muted or self._stats.mic_active_apps:
                     w += 12
+                h = self.cfg.compact_height
             if self._drag_hover:
                 w = max(w, 230)
-            h = self.cfg.compact_height
 
         x = geo.x() + (geo.width() - w) // 2
         y = geo.y() + self.cfg.top_offset
@@ -1887,10 +1912,14 @@ class NotchWindow(QWidget):
         if mode == NotchWindow.MODE_HIDDEN:
             return 3.0
         if mode == NotchWindow.MODE_TOAST:
-            return min(h / 2.0, 24.0)
+            return min(h / 2.0, 26.0)
         if mode == NotchWindow.MODE_EXPANDED:
-            return 20.0
-        return min(h / 2.0, 15.0)
+            return min(h / 2.0, 28.0)
+        return h / 2.0
+
+    def _sync_expanded_size(self, target: Optional[QRect] = None) -> None:
+        r = target if target is not None else self._target_rect(self.MODE_EXPANDED)
+        self._exp_w.setFixedSize(max(120, r.width() - 16), max(80, r.height() - 8))
 
     def _begin_high_res_timer(self) -> None:
         if not self._anim_timer_active:
@@ -1945,6 +1974,7 @@ class NotchWindow(QWidget):
         cw = max(80, target.width() - 16)
         ch = max(20, target.height() - 8)
         if mode == self.MODE_EXPANDED:
+            self._sync_expanded_size(target)
             self._exp_w.ensurePolished()
             to_snap = self._exp_w.grab()
         elif mode == self.MODE_TOAST:
@@ -2186,8 +2216,11 @@ class NotchWindow(QWidget):
     def _switch_tab(self, index: int) -> None:
         self._current_tab = index
         self._stack.setCurrentIndex(index)
+        self._sync_expanded_size()
         for i, btn in enumerate(self._nav_btns):
             btn.set_active(i == index, self._theme.text_secondary, self._theme.text_primary)
+        if self._mode == self.MODE_EXPANDED:
+            self._reposition(animate=True)
         if index == self.TAB_NOTIF:
             self._notifs.mark_all_read()
         if index == self.TAB_AI:
@@ -2273,21 +2306,21 @@ class NotchWindow(QWidget):
             app_d = info.app_display.lower()
             if "spotify" in app_d:
                 self._m_app_badge.setText("SP")
-                self._m_app_badge.setStyleSheet("background:#1DB954;color:#000;border:2px solid #0B0C10;border-radius:11px;font-size:8px;font-weight:800;")
+                self._m_app_badge.setStyleSheet("background:#1DB954;color:#000;border:2px solid #0B0C10;border-radius:10px;padding:0;font-size:8px;font-weight:800;")
             elif "chrome" in app_d or "edge" in app_d or "brave" in app_d:
                 self._m_app_badge.setText("▶")
-                self._m_app_badge.setStyleSheet("background:#EF4444;color:#FFF;border:2px solid #0B0C10;border-radius:11px;font-size:9px;font-weight:800;")
+                self._m_app_badge.setStyleSheet("background:#EF4444;color:#FFF;border:2px solid #0B0C10;border-radius:10px;padding:0;font-size:9px;font-weight:800;")
             else:
                 self._m_app_badge.setText(info.app_display[:2].upper() or "♪")
-                self._m_app_badge.setStyleSheet("background:#1E293B;color:#FFF;border:2px solid #0B0C10;border-radius:11px;font-size:8px;font-weight:800;")
+                self._m_app_badge.setStyleSheet("background:#1E293B;color:#FFF;border:2px solid #0B0C10;border-radius:10px;padding:0;font-size:8px;font-weight:800;")
 
             thumb_sig = zlib.crc32(info.thumbnail_b64.encode("ascii", "ignore")) if info.thumbnail_b64 else 0
             art_key = f"{info.title}|{info.artist}|{thumb_sig}"
             if art_key != self._last_art_key:
                 self._last_art_key = art_key
                 self._media_art_pix = info.to_pixmap()
-                self._media_art_card_pix = rounded_pixmap(self._media_art_pix, 66, 14) if self._media_art_pix is not None else None
-                self._media_art_pill_pix = rounded_pixmap(self._media_art_pix, 18, 5) if self._media_art_pix is not None else None
+                self._media_art_card_pix = rounded_pixmap(self._media_art_pix, 58, 14) if self._media_art_pix is not None else None
+                self._media_art_pill_pix = rounded_pixmap(self._media_art_pix, 20, 6) if self._media_art_pix is not None else None
                 self._media_accent = extract_dominant_color(self._media_art_pix, self._theme.accent)
                 self._m_seek.set_colors(self._media_accent, self._theme.is_light)
                 self._m_spec.set_accent(self._media_accent.name())
@@ -2460,11 +2493,9 @@ class NotchWindow(QWidget):
             self._pill_pet.setVisible(False)
             self._pill_art.setVisible(True)
             self._pill_spec.setVisible(self._media.is_playing)
-            label = self._media.title
-            if self._media.artist:
-                label = f"{self._media.title} · {self._media.artist}"
-            if len(label) > 24:
-                label = label[:22] + "…"
+            label = self._media.title.strip()
+            if len(label) > 20:
+                label = label[:18] + "…"
             self._pill_title.setText(label)
             return
 

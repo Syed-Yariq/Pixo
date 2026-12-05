@@ -337,8 +337,10 @@ class VerticalCapsuleSlider(QWidget):
             fill_col = QColor("#1E293B") if self._light_mode else QColor("#F1F0EA")
             p.fillRect(0, h - fill_h, w, fill_h, fill_col)
 
-        p.setPen(QColor("#64748B") if self._light_mode else QColor(255, 255, 255, 130))
-        p.setFont(QFont("Segoe UI", 8, QFont.Weight.DemiBold))
+        p.setPen(QColor("#64748B") if self._light_mode else QColor(255, 255, 255, 165))
+        vf = QFont("Segoe UI", 8, QFont.Weight.Bold)
+        vf.setStyleStrategy(QFont.StyleStrategy.PreferAntialias)
+        p.setFont(vf)
         txt = f"{self._val}%" if self._enabled else "N/A"
         p.drawText(QRectF(0, 6, w, 16), Qt.AlignmentFlag.AlignCenter, txt)
 
@@ -382,7 +384,9 @@ class CircularTimerRing(QWidget):
             p.drawArc(rect, 90 * 16, int(-self._progress * 360 * 16))
 
         p.setPen(self._text_color)
-        p.setFont(QFont("Segoe UI", 9, QFont.Weight.Bold))
+        tf = QFont("Segoe UI", 9, QFont.Weight.Bold)
+        tf.setStyleStrategy(QFont.StyleStrategy.PreferAntialias)
+        p.setFont(tf)
         p.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, self._text)
         p.end()
 
@@ -410,7 +414,9 @@ class ThinMetricLine(QWidget):
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
 
         p.setPen(QColor("#94A3B8"))
-        p.setFont(QFont("Segoe UI", 8, QFont.Weight.DemiBold))
+        lf = QFont("Segoe UI", 8, QFont.Weight.Bold)
+        lf.setStyleStrategy(QFont.StyleStrategy.PreferAntialias)
+        p.setFont(lf)
         p.drawText(QRectF(0, 0, 32, self.height()), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, self._label)
 
         bar_x = 34
@@ -429,7 +435,9 @@ class ThinMetricLine(QWidget):
         p.drawEllipse(QPointF(bar_x + fill_w, cy), 2.6, 2.6)
 
         p.setPen(QColor(self._text_col))
-        p.setFont(QFont("Segoe UI", 8, QFont.Weight.Bold))
+        rf = QFont("Segoe UI", 8, QFont.Weight.Bold)
+        rf.setStyleStrategy(QFont.StyleStrategy.PreferAntialias)
+        p.setFont(rf)
         p.drawText(
             QRectF(self.width() - 36, 0, 36, self.height()),
             Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight,
@@ -458,13 +466,13 @@ class CalendarCard(QFrame):
         self._lbl_dow.setStyleSheet("font-size: 9px; font-weight: 700;")
         self._lbl_mon = QLabel("DEC")
         self._lbl_mon.setObjectName("muted")
-        self._lbl_mon.setStyleSheet("font-size: 9px; font-weight: 600;")
+        self._lbl_mon.setStyleSheet("font-size: 9px; font-weight: 700;")
         meta.addWidget(self._lbl_dow)
         meta.addWidget(self._lbl_mon)
 
         self._lbl_week = QLabel("Week 49")
         self._lbl_week.setObjectName("muted")
-        self._lbl_week.setStyleSheet("font-size: 9px; font-weight: 600;")
+        self._lbl_week.setStyleSheet("font-size: 9px; font-weight: 700;")
 
         top.addWidget(self._lbl_day_num)
         top.addLayout(meta)
@@ -516,8 +524,8 @@ class CalendarCard(QFrame):
                 ln.setStyleSheet("font-size: 9px; font-weight: 700; color: #FFFFFF;")
             else:
                 col.setStyleSheet("background: transparent; border-radius: 6px;")
-                ld.setStyleSheet("font-size: 8px; font-weight: 600; color: #94A3B8;")
-                ln.setStyleSheet("font-size: 9px; font-weight: 600;")
+                ld.setStyleSheet("font-size: 8px; font-weight: 700; color: #94A3B8;")
+                ln.setStyleSheet("font-size: 9px; font-weight: 700;")
 
 
 class MicVuMeter(QWidget):

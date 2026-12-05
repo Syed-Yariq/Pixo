@@ -23,15 +23,15 @@ STARTUP_VALUE_NAME = "Pixo"
 
 @dataclass
 class NotchConfig:
-    config_version: int = 5
+    config_version: int = 6
     theme: str = "black"  # black, obsidian, liquid_glass, acrylic_frost, pastel_aurora
     pet: str = "cat"  # cat, robot, ghost, axolotl, none
     monitor_index: int = 0
     top_offset: int = 4
     compact_width: int = 148
-    compact_height: int = 30
-    expanded_width: int = 408
-    expanded_height: int = 232
+    compact_height: int = 32
+    expanded_width: int = 400
+    expanded_height: int = 220
     auto_hide_idle: bool = True
     auto_gaming_strip: bool = False
     auto_collapse_ms: int = 110
@@ -92,12 +92,20 @@ def load_config() -> NotchConfig:
                 defaults["auto_hide_idle"] = True
                 defaults["auto_gaming_strip"] = False
                 defaults["config_version"] = 5
+            if saved_ver < 6:
+                if defaults.get("expanded_width") == 408:
+                    defaults["expanded_width"] = 400
+                if defaults.get("expanded_height") == 232:
+                    defaults["expanded_height"] = 220
+                if defaults.get("compact_height") == 30:
+                    defaults["compact_height"] = 32
+                defaults["config_version"] = 6
             # Filter out shelf files that no longer exist
             defaults["shelf_files"] = [
                 p for p in defaults.get("shelf_files", []) if os.path.exists(p)
             ]
             cfg = NotchConfig(**defaults)
-            if saved_ver < 5:
+            if saved_ver < 6:
                 save_config(cfg)
             return cfg
         except Exception:
