@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import ctypes
+import mmap
 import os
+import struct
 import subprocess
 import threading
 import time
@@ -261,6 +263,12 @@ class SystemStats:
     mic_muted: Optional[bool] = None
     mic_count: int = 0
     fullscreen_active: bool = False
+    game_fullscreen_active: bool = False
+    gpu_pct: Optional[int] = None
+    gpu_temp_c: Optional[int] = None
+    cpu_temp_c: Optional[int] = None
+    fps: Optional[float] = None
+    frametime_ms: Optional[float] = None
     mic_active_apps: List[str] = field(default_factory=list)
 
 
@@ -358,6 +366,444 @@ def _is_desktop_covered(
     return (covered / work_area) >= threshold
 
 
+class _AdlAdapterInfo(Structure):
+    _fields_ = [
+        ("iSize", ctypes.c_int),
+        ("iAdapterIndex", ctypes.c_int),
+        ("strUDID", ctypes.c_char * 256),
+        ("iBusNumber", ctypes.c_int),
+        ("iDeviceNumber", ctypes.c_int),
+        ("iFunctionNumber", ctypes.c_int),
+        ("iVendorID", ctypes.c_int),
+        ("strAdapterName", ctypes.c_char * 256),
+        ("strDisplayName", ctypes.c_char * 256),
+        ("iPresent", ctypes.c_int),
+        ("iExist", ctypes.c_int),
+        ("strDriverPath", ctypes.c_char * 256),
+        ("strDriverPathExt", ctypes.c_char * 256),
+        ("strPNPString", ctypes.c_char * 256),
+        ("iOSDisplayIndex", ctypes.c_int),
+    ]
+
+
+class _AdlSingleSensor(Structure):
+    _fields_ = [("supported", ctypes.c_int), ("value", ctypes.c_int)]
+
+
+class _AdlPmLogOutput(Structure):
+    _fields_ = [("size", ctypes.c_int), ("sensors", _AdlSingleSensor * 256)]
+
+
+class _AdlTemperature(Structure):
+    _fields_ = [("iSize", ctypes.c_int), ("iTemperature", ctypes.c_int)]
+
+
+class _AdlActivity(Structure):
+    _fields_ = [
+        ("iSize", ctypes.c_int),
+        ("iEngineClock", ctypes.c_int),
+        ("iMemoryClock", ctypes.c_int),
+        ("iVddc", ctypes.c_int),
+        ("iActivityPercent", ctypes.c_int),
+        ("iCurrentPerformanceLevel", ctypes.c_int),
+        ("iCurrentBusSpeed", ctypes.c_int),
+        ("iCurrentBusLanes", ctypes.c_int),
+        ("iMaximumBusLanes", ctypes.c_int),
+        ("iReserved", ctypes.c_int),
+    ]
+
+
+class _DwmTimingInfo(Structure):
+    _fields_ = [
+        ("cbSize", wintypes.UINT),
+        ("rateRefreshNum", wintypes.UINT),
+        ("rateRefreshDen", wintypes.UINT),
+        ("qpcRefreshPeriod", ctypes.c_uint64),
+        ("rateComposeNum", wintypes.UINT),
+        ("rateComposeDen", wintypes.UINT),
+        ("qpcVBlank", ctypes.c_uint64),
+        ("cRefresh", ctypes.c_uint64),
+        ("cDXRefresh", ctypes.c_uint),
+        ("qpcCompose", ctypes.c_uint64),
+        ("cFrame", ctypes.c_uint64),
+        ("cDXPresent", ctypes.c_uint),
+        ("cRefreshFrame", ctypes.c_uint64),
+        ("cFrameSubmitted", ctypes.c_uint64),
+        ("cDXPresentSubmitted", ctypes.c_uint),
+        ("cFrameConfirmed", ctypes.c_uint64),
+        ("cDXPresentConfirmed", ctypes.c_uint),
+        ("cRefreshConfirmed", ctypes.c_uint64),
+        ("cDXRefreshConfirmed", ctypes.c_uint),
+        ("cFramesLate", ctypes.c_uint64),
+        ("cFramesOutstanding", ctypes.c_uint),
+        ("cFrameDisplayed", ctypes.c_uint64),
+        ("qpcFrameDisplayed", ctypes.c_uint64),
+        ("cRefreshFrameDisplayed", ctypes.c_uint64),
+        ("cFrameComplete", ctypes.c_uint64),
+        ("qpcFrameComplete", ctypes.c_uint64),
+        ("cFramePending", ctypes.c_uint64),
+        ("qpcFramePending", ctypes.c_uint64),
+        ("cFramesDisplayed", ctypes.c_uint64),
+        ("cFramesComplete", ctypes.c_uint64),
+        ("cFramesPending", ctypes.c_uint64),
+        ("cFramesAvailable", ctypes.c_uint64),
+        ("cFramesDropped", ctypes.c_uint64),
+        ("cFramesMissed", ctypes.c_uint64),
+        ("cRefreshNextDisplayed", ctypes.c_uint64),
+        ("cRefreshNextPresented", ctypes.c_uint64),
+        ("cRefreshesDisplayed", ctypes.c_uint64),
+        ("cRefreshesPresented", ctypes.c_uint64),
+        ("cRefreshStarted", ctypes.c_uint64),
+        ("cPixelsReceived", ctypes.c_uint64),
+        ("cPixelsDrawn", ctypes.c_uint64),
+        ("cBuffersEmpty", ctypes.c_uint64),
+    ]
+
+
+class _AmdAdlReader:
+    """User-mode GPU & APU sensor reader via AMD atiadlxx.dll (PMLog + Overdrive5)."""
+
+    def __init__(self) -> None:
+        self._adl = None
+        self._ctx = None
+        self._adapters: List[int] = []
+        self._keep_alive: List[object] = []
+        self._failed = False
+
+    def _ensure(self) -> bool:
+        if self._ctx is not None:
+            return True
+        if self._failed:
+            return False
+        try:
+            adl = ctypes.WinDLL("atiadlxx.dll")
+            ALLOC = ctypes.WINFUNCTYPE(ctypes.c_void_p, ctypes.c_int)
+
+            def _malloc(sz: int):
+                buf = (ctypes.c_ubyte * max(1, int(sz)))()
+                self._keep_alive.append(buf)
+                if len(self._keep_alive) > 32:
+                    self._keep_alive = self._keep_alive[-16:]
+                return ctypes.addressof(buf)
+
+            cb = ALLOC(_malloc)
+            self._keep_alive.append(cb)
+            ctx = ctypes.c_void_p()
+            if adl.ADL2_Main_Control_Create(cb, 1, byref(ctx)) != 0 or not ctx.value:
+                self._failed = True
+                return False
+
+            cnt = ctypes.c_int(0)
+            if adl.ADL2_Adapter_NumberOfAdapters_Get(ctx, byref(cnt)) != 0 or cnt.value <= 0:
+                adl.ADL2_Main_Control_Destroy(ctx)
+                self._failed = True
+                return False
+
+            arr = (_AdlAdapterInfo * cnt.value)()
+            for item in arr:
+                item.iSize = sizeof(_AdlAdapterInfo)
+            adl.ADL2_Adapter_AdapterInfo_Get(ctx, arr, sizeof(arr))
+
+            seen_bus = set()
+            idxs: List[int] = []
+            for item in arr:
+                if not item.iPresent or item.iBusNumber in seen_bus:
+                    continue
+                seen_bus.add(item.iBusNumber)
+                idxs.append(int(item.iAdapterIndex))
+
+            self._adl = adl
+            self._ctx = ctx
+            self._adapters = idxs
+            return bool(self._adapters)
+        except Exception:
+            self._failed = True
+            return False
+
+    def sample(self) -> Tuple[Optional[int], Optional[int], Optional[int]]:
+        """Return (gpu_pct, gpu_temp_c, cpu_temp_c)."""
+        if not self._ensure():
+            return None, None, None
+        gpu_pct: Optional[int] = None
+        gpu_temp: Optional[int] = None
+        cpu_temp: Optional[int] = None
+        soc_temp: Optional[int] = None
+
+        pm = _AdlPmLogOutput()
+        has_pmlog = hasattr(self._adl, "ADL2_New_QueryPMLogData_Get")
+        best_score = -1
+
+        for idx in self._adapters:
+            if has_pmlog:
+                pm.size = sizeof(_AdlPmLogOutput)
+                try:
+                    if self._adl.ADL2_New_QueryPMLogData_Get(self._ctx, idx, byref(pm)) == 0:
+                        # 8=EDGE temp, 19=GFX activity, 29=SOC temp, 32=CPU temp
+                        s_edge = pm.sensors[8]
+                        s_act = pm.sensors[19]
+                        s_soc = pm.sensors[29]
+                        s_cpu = pm.sensors[32]
+                        if s_cpu.supported and 10 <= s_cpu.value <= 120:
+                            cpu_temp = int(s_cpu.value)
+                        if s_soc.supported and 10 <= s_soc.value <= 120:
+                            soc_temp = int(s_soc.value)
+
+                        # Prefer discrete GPU (supports EDGE sensor 8 and/or higher GFX usage)
+                        score = (200 if s_edge.supported else 0) + (int(s_act.value) if s_act.supported else 0)
+                        if (s_edge.supported or s_act.supported) and score > best_score:
+                            best_score = score
+                            if s_act.supported and 0 <= s_act.value <= 100:
+                                gpu_pct = int(s_act.value)
+                            if s_edge.supported and 10 <= s_edge.value <= 120:
+                                gpu_temp = int(s_edge.value)
+                except Exception:
+                    pass
+
+            if gpu_temp is None and hasattr(self._adl, "ADL2_Overdrive5_Temperature_Get"):
+                try:
+                    t = _AdlTemperature(iSize=sizeof(_AdlTemperature))
+                    if self._adl.ADL2_Overdrive5_Temperature_Get(self._ctx, idx, 0, byref(t)) == 0:
+                        c = int(round(t.iTemperature / 1000.0))
+                        if 10 <= c <= 120:
+                            gpu_temp = c
+                except Exception:
+                    pass
+
+            if gpu_pct is None and hasattr(self._adl, "ADL2_Overdrive5_CurrentActivity_Get"):
+                try:
+                    act = _AdlActivity(iSize=sizeof(_AdlActivity))
+                    if self._adl.ADL2_Overdrive5_CurrentActivity_Get(self._ctx, idx, byref(act)) == 0:
+                        if 0 <= act.iActivityPercent <= 100:
+                            gpu_pct = int(act.iActivityPercent)
+                except Exception:
+                    pass
+
+        return gpu_pct, gpu_temp, (cpu_temp if cpu_temp is not None else soc_temp)
+
+    def close(self) -> None:
+        if self._adl is not None and self._ctx is not None:
+            try:
+                self._adl.ADL2_Main_Control_Destroy(self._ctx)
+            except Exception:
+                pass
+        self._ctx = None
+        self._keep_alive.clear()
+
+
+class _PdhCounterReader:
+    """Lightweight user-mode PDH query for GPU utilization (any vendor) & ACPI thermal zones."""
+
+    def __init__(self) -> None:
+        self._pdh = None
+        self._query = None
+        self._gpu_c = None
+        self._thm_c = None
+        self._primed = False
+        self._failed = False
+
+    def _ensure(self) -> bool:
+        if self._query is not None:
+            return True
+        if self._failed:
+            return False
+        try:
+            pdh = ctypes.WinDLL("pdh.dll")
+            q = ctypes.c_void_p()
+            if pdh.PdhOpenQueryW(None, 0, byref(q)) != 0 or not q.value:
+                self._failed = True
+                return False
+            gpu_c = ctypes.c_void_p()
+            thm_c = ctypes.c_void_p()
+            if pdh.PdhAddEnglishCounterW(q, r"\GPU Engine(*)\Utilization Percentage", 0, byref(gpu_c)) != 0:
+                gpu_c = ctypes.c_void_p()
+            if pdh.PdhAddEnglishCounterW(q, r"\Thermal Zone Information(*)\Temperature", 0, byref(thm_c)) != 0:
+                thm_c = ctypes.c_void_p()
+            if not gpu_c.value and not thm_c.value:
+                pdh.PdhCloseQuery(q)
+                self._failed = True
+                return False
+            pdh.PdhCollectQueryData(q)
+            self._pdh = pdh
+            self._query = q
+            self._gpu_c = gpu_c
+            self._thm_c = thm_c
+            return True
+        except Exception:
+            self._failed = True
+            return False
+
+    def _read_double_array(self, counter_handle) -> List[Tuple[str, float]]:
+        if not counter_handle or not counter_handle.value:
+            return []
+        PDH_FMT_DOUBLE = 0x00000200
+        PDH_MORE_DATA = 0x800007D2
+
+        class _Item(Structure):
+            _fields_ = [
+                ("szName", ctypes.c_wchar_p),
+                ("CStatus", wintypes.DWORD),
+                ("reserved", wintypes.DWORD),
+                ("doubleValue", ctypes.c_double),
+            ]
+
+        buf_sz = wintypes.DWORD(0)
+        count = wintypes.DWORD(0)
+        rc = self._pdh.PdhGetFormattedCounterArrayW(counter_handle, PDH_FMT_DOUBLE, byref(buf_sz), byref(count), None)
+        if (rc & 0xFFFFFFFF) != PDH_MORE_DATA or buf_sz.value == 0:
+            return []
+        buf = (ctypes.c_ubyte * buf_sz.value)()
+        rc = self._pdh.PdhGetFormattedCounterArrayW(counter_handle, PDH_FMT_DOUBLE, byref(buf_sz), byref(count), buf)
+        if rc != 0 or count.value == 0:
+            return []
+        items = ctypes.cast(buf, POINTER(_Item))
+        out: List[Tuple[str, float]] = []
+        for i in range(count.value):
+            it = items[i]
+            if it.CStatus == 0:
+                out.append((it.szName or "", float(it.doubleValue)))
+        return out
+
+    def sample(self) -> Tuple[Optional[int], Optional[int]]:
+        """Return (gpu_pct, thermal_c)."""
+        if not self._ensure():
+            return None, None
+        try:
+            if self._pdh.PdhCollectQueryData(self._query) != 0:
+                return None, None
+            if not self._primed:
+                self._primed = True
+                return None, None
+            gpu_pct: Optional[int] = None
+            gpu_vals = self._read_double_array(self._gpu_c)
+            if gpu_vals:
+                eng_totals: dict[str, float] = {}
+                for name, val in gpu_vals:
+                    key = name.split("engtype_")[-1] if "engtype_" in name else "0"
+                    eng_totals[key] = eng_totals.get(key, 0.0) + max(0.0, val)
+                if eng_totals:
+                    gpu_pct = max(0, min(100, int(round(max(eng_totals.values())))))
+
+            thm_c: Optional[int] = None
+            thm_vals = self._read_double_array(self._thm_c)
+            temps: List[int] = []
+            for _n, val in thm_vals:
+                c = int(round(val - 273.15)) if val > 200.0 else int(round(val))
+                if 15 <= c <= 120:
+                    temps.append(c)
+            if temps:
+                thm_c = max(temps)
+            return gpu_pct, thm_c
+        except Exception:
+            return None, None
+
+    def close(self) -> None:
+        if self._pdh is not None and self._query is not None:
+            try:
+                self._pdh.PdhCloseQuery(self._query)
+            except Exception:
+                pass
+        self._query = None
+
+
+def _read_nvml_stats() -> Tuple[Optional[int], Optional[int]]:
+    """Optional NVIDIA GPU utilization & temperature via nvml.dll."""
+    if not os.path.exists(r"C:\Windows\System32\nvml.dll"):
+        return None, None
+    try:
+        nvml = ctypes.WinDLL("nvml.dll")
+
+        class _Util(Structure):
+            _fields_ = [("gpu", wintypes.UINT), ("memory", wintypes.UINT)]
+
+        if nvml.nvmlInit_v2() != 0:
+            return None, None
+        try:
+            dev = ctypes.c_void_p()
+            if nvml.nvmlDeviceGetHandleByIndex_v2(0, byref(dev)) != 0:
+                return None, None
+            u = _Util()
+            pct = int(u.gpu) if nvml.nvmlDeviceGetUtilizationRates(dev, byref(u)) == 0 else None
+            t = wintypes.UINT(0)
+            temp = int(t.value) if nvml.nvmlDeviceGetTemperature(dev, 0, byref(t)) == 0 else None
+            return pct, temp
+        finally:
+            try:
+                nvml.nvmlShutdown()
+            except Exception:
+                pass
+    except Exception:
+        return None, None
+
+
+class _FpsSampler:
+    """Estimate live FPS & frametime via RTSS shared memory (if running) or DWM composition delta."""
+
+    def __init__(self) -> None:
+        self._dwmapi = None
+        try:
+            self._dwmapi = ctypes.WinDLL("dwmapi.dll")
+        except Exception:
+            pass
+        self._prev_frames: Optional[int] = None
+        self._prev_t: float = 0.0
+
+    def sample(self, fg_pid: int) -> Tuple[Optional[float], Optional[float]]:
+        # 1) RTSS Shared Memory (exact per-game FPS & frametime when Afterburner/RTSS is running)
+        try:
+            mm = mmap.mmap(-1, 65536, tagname="RTSSSharedMemoryV2", access=mmap.ACCESS_READ)
+            try:
+                sig, ver, entry_sz, entry_off, entry_cnt = struct.unpack_from("<4sIIII", mm, 0)
+                if sig == b"RTSS" and entry_sz >= 300 and entry_cnt <= 256:
+                    best_fps: Optional[float] = None
+                    best_ft: Optional[float] = None
+                    for i in range(entry_cnt):
+                        base = entry_off + i * entry_sz
+                        if base + 304 > len(mm):
+                            break
+                        pid = struct.unpack_from("<I", mm, base)[0]
+                        if pid == 0:
+                            continue
+                        # dwTime0, dwTime1, dwFrames, dwFrameTime sit right after dwProcessID(4)+szName(260)+dwFlags(4)
+                        t0, t1, frames, ft_us = struct.unpack_from("<IIII", mm, base + 268)
+                        dt_ms = t1 - t0
+                        if dt_ms > 0 and frames > 0:
+                            fps = (frames * 1000.0) / dt_ms
+                            ft_ms = (ft_us / 1000.0) if ft_us > 0 else (1000.0 / max(1.0, fps))
+                            if pid == fg_pid:
+                                return round(fps, 1), round(ft_ms, 1)
+                            if best_fps is None:
+                                best_fps, best_ft = round(fps, 1), round(ft_ms, 1)
+                    if best_fps is not None:
+                        return best_fps, best_ft
+            finally:
+                mm.close()
+        except Exception:
+            pass
+
+        # 2) DWM composition frame timing delta (windowed / borderless compose cadence)
+        if self._dwmapi is not None:
+            try:
+                ti = _DwmTimingInfo()
+                ti.cbSize = sizeof(_DwmTimingInfo)
+                if self._dwmapi.DwmGetCompositionTimingInfo(None, byref(ti)) == 0:
+                    now = time.monotonic()
+                    frames = int(ti.cFramesDisplayed)
+                    if self._prev_frames is not None and (now - self._prev_t) > 0.2:
+                        df = frames - self._prev_frames
+                        dt = now - self._prev_t
+                        self._prev_frames = frames
+                        self._prev_t = now
+                        if 0 < df < 2000:
+                            fps = df / dt
+                            return round(fps, 1), round(1000.0 / max(1.0, fps), 1)
+                    else:
+                        self._prev_frames = frames
+                        self._prev_t = now
+            except Exception:
+                pass
+        return None, None
+
+
 class SystemMonitor:
     def __init__(self) -> None:
         self._kernel32 = ctypes.windll.kernel32
@@ -367,9 +813,16 @@ class SystemMonitor:
             self._dwmapi = ctypes.windll.dwmapi
         except Exception:
             self._dwmapi = None
+        self._adl = _AmdAdlReader()
+        self._pdh = _PdhCounterReader()
+        self._fps = _FpsSampler()
         self._prev_cpu: Optional[Tuple[int, int, int]] = None
         self._prev_net: Optional[Tuple[int, int, float]] = None
         self._com_init = False
+
+    def close(self) -> None:
+        self._adl.close()
+        self._pdh.close()
 
     def _ensure_com(self) -> None:
         if not self._com_init:
@@ -732,6 +1185,57 @@ class SystemMonitor:
             return True
         return False
 
+    def is_foreground_fullscreen_game(self, own_hwnd: int = 0) -> bool:
+        """Return True if the active foreground window covers the full monitor (borderless/exclusive game)."""
+        hwnd = self._user32.GetForegroundWindow()
+        if not hwnd or (own_hwnd and hwnd == own_hwnd):
+            return False
+        if not self._user32.IsWindowVisible(hwnd) or self._user32.IsIconic(hwnd):
+            return False
+        pid = ctypes.c_uint(0)
+        self._user32.GetWindowThreadProcessId(hwnd, byref(pid))
+        if pid.value == os.getpid():
+            return False
+
+        if self._dwmapi is not None:
+            cloaked = ctypes.c_int(0)
+            if self._dwmapi.DwmGetWindowAttribute(hwnd, 14, byref(cloaked), sizeof(cloaked)) == 0 and cloaked.value != 0:
+                return False
+
+        ex_style = self._user32.GetWindowLongW(hwnd, -20)
+        if (ex_style & 0x00000080) or (ex_style & 0x00080020) == 0x00080020:
+            return False
+
+        cls_buf = ctypes.create_unicode_buffer(64)
+        self._user32.GetClassNameW(hwnd, cls_buf, 64)
+        if cls_buf.value in _SHELL_WINDOW_CLASSES:
+            return False
+
+        win_mon = self._user32.MonitorFromWindow(hwnd, 0)
+        if own_hwnd:
+            own_mon = self._user32.MonitorFromWindow(own_hwnd, 2)
+            if own_mon and win_mon != own_mon:
+                return False
+        if not win_mon:
+            return False
+
+        rect = wintypes.RECT()
+        if not self._user32.GetWindowRect(hwnd, byref(rect)):
+            return False
+        mi = MONITORINFO()
+        mi.cbSize = sizeof(MONITORINFO)
+        if not self._user32.GetMonitorInfoW(win_mon, byref(mi)):
+            return False
+        mr = mi.rcMonitor
+        return (
+            rect.left <= mr.left + 2
+            and rect.top <= mr.top + 2
+            and rect.right >= mr.right - 2
+            and rect.bottom >= mr.bottom - 2
+            and (rect.right - rect.left) >= 640
+            and (rect.bottom - rect.top) >= 480
+        )
+
     def is_fullscreen_foreground(self, own_hwnd: int = 0) -> bool:
         return self.has_fullscreen_window(own_hwnd)
 
@@ -772,6 +1276,40 @@ class SystemMonitor:
             stats.mic_count,
         ) = self.get_audio_state()
         stats.fullscreen_active = self.is_fullscreen_foreground(own_hwnd)
+        stats.game_fullscreen_active = self.is_foreground_fullscreen_game(own_hwnd)
+
+        # GPU %, GPU/CPU temps, and FPS/Frametime
+        gpu_pct, gpu_temp, cpu_temp = self._adl.sample()
+        if gpu_pct is None or gpu_temp is None:
+            nv_pct, nv_temp = _read_nvml_stats()
+            if gpu_pct is None:
+                gpu_pct = nv_pct
+            if gpu_temp is None:
+                gpu_temp = nv_temp
+        if gpu_pct is None or cpu_temp is None:
+            pdh_gpu, pdh_thm = self._pdh.sample()
+            if gpu_pct is None:
+                gpu_pct = pdh_gpu
+            if cpu_temp is None:
+                cpu_temp = pdh_thm
+
+        fg_pid = 0
+        try:
+            fg_hwnd = self._user32.GetForegroundWindow()
+            if fg_hwnd:
+                p = ctypes.c_uint(0)
+                self._user32.GetWindowThreadProcessId(fg_hwnd, byref(p))
+                fg_pid = int(p.value)
+        except Exception:
+            pass
+        fps, ft_ms = self._fps.sample(fg_pid)
+
+        stats.gpu_pct = gpu_pct
+        stats.gpu_temp_c = gpu_temp
+        stats.cpu_temp_c = cpu_temp
+        stats.fps = fps
+        stats.frametime_ms = ft_ms
+
         if include_mic_apps:
             stats.mic_active_apps, _ = self.get_mic_apps()
         return stats
@@ -1100,6 +1638,7 @@ class StatsWorker(QThread):
     stats_ready = pyqtSignal(object, float)  # SystemStats, own_ram_mb
     audio_changed = pyqtSignal(int, bool)  # volume_pct, speaker_muted
     fullscreen_changed = pyqtSignal(bool)
+    game_fullscreen_changed = pyqtSignal(bool)
 
     def __init__(self, own_hwnd_fn, parent=None) -> None:
         super().__init__(parent)
@@ -1117,32 +1656,40 @@ class StatsWorker(QThread):
         last_full = 0.0
         last_fs = 0.0
         prev_fs: Optional[bool] = None
+        prev_gfs: Optional[bool] = None
         prev_vol: Optional[int] = None
         prev_mute: Optional[bool] = None
-        while self._running:
-            now_m = time.monotonic()
-            try:
-                vol, muted = self._monitor.get_speaker_state()
-                if prev_vol is not None and (vol != prev_vol or muted != prev_mute):
-                    self.audio_changed.emit(vol, muted)
-                prev_vol, prev_mute = vol, muted
+        try:
+            while self._running:
+                now_m = time.monotonic()
+                try:
+                    vol, muted = self._monitor.get_speaker_state()
+                    if prev_vol is not None and (vol != prev_vol or muted != prev_mute):
+                        self.audio_changed.emit(vol, muted)
+                    prev_vol, prev_mute = vol, muted
 
-                hwnd = self._own_hwnd_fn()
-                if (now_m - last_fs) >= 0.28:
-                    last_fs = now_m
-                    fs_now = self._monitor.has_fullscreen_window(hwnd)
-                    if prev_fs is None or fs_now != prev_fs:
-                        prev_fs = fs_now
-                        self.fullscreen_changed.emit(fs_now)
+                    hwnd = self._own_hwnd_fn()
+                    if (now_m - last_fs) >= 0.28:
+                        last_fs = now_m
+                        fs_now = self._monitor.has_fullscreen_window(hwnd)
+                        if prev_fs is None or fs_now != prev_fs:
+                            prev_fs = fs_now
+                            self.fullscreen_changed.emit(fs_now)
+                        gfs_now = self._monitor.is_foreground_fullscreen_game(hwnd)
+                        if prev_gfs is None or gfs_now != prev_gfs:
+                            prev_gfs = gfs_now
+                            self.game_fullscreen_changed.emit(gfs_now)
 
-                if (now_m - last_full) >= 0.9:
-                    last_full = now_m
-                    scan_mic = (now_m - last_mic) >= 2.0
-                    if scan_mic:
-                        last_mic = now_m
-                    stats = self._monitor.sample(now_m, hwnd, include_mic_apps=scan_mic)
-                    ram_mb = get_own_ram_mb()
-                    self.stats_ready.emit(stats, ram_mb)
-            except Exception:
-                pass
-            self.msleep(140)
+                    if (now_m - last_full) >= 0.9:
+                        last_full = now_m
+                        scan_mic = (now_m - last_mic) >= 2.0
+                        if scan_mic:
+                            last_mic = now_m
+                        stats = self._monitor.sample(now_m, hwnd, include_mic_apps=scan_mic)
+                        ram_mb = get_own_ram_mb()
+                        self.stats_ready.emit(stats, ram_mb)
+                except Exception:
+                    pass
+                self.msleep(140)
+        finally:
+            self._monitor.close()

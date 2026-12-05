@@ -98,7 +98,7 @@ class NotchTrayController:
         act_toggle.triggered.connect(window.toggle_expand)
         menu.addAction(act_toggle)
 
-        act_slim = QAction("Toggle Slim Gaming Strip", menu)
+        act_slim = QAction("Toggle Performance Overlay", menu)
         act_slim.triggered.connect(window.toggle_slim_mode)
         menu.addAction(act_slim)
 

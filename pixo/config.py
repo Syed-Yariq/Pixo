@@ -34,6 +34,14 @@ class NotchConfig:
     expanded_height: int = 220
     auto_hide_idle: bool = True
     auto_gaming_strip: bool = False
+    game_click_through: bool = True
+    perf_show_cpu: bool = True
+    perf_show_ram: bool = True
+    perf_show_gpu: bool = True
+    perf_show_fps: bool = True
+    perf_show_cpu_temp: bool = True
+    perf_show_gpu_temp: bool = True
+    perf_show_clock: bool = False
     auto_collapse_ms: int = 110
     show_clock_in_pill: bool = True
     show_cpu_in_pill: bool = False

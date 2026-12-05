@@ -250,6 +250,7 @@ class NotchWindow(QWidget):
         self._manual_slim = False
         self._drag_hover = False
         self._hover_active = False
+        self._click_through_active = False
 
         self._media = MediaInfo()
         self._media_art_pix: Optional[QPixmap] = None
@@ -319,14 +320,68 @@ class NotchWindow(QWidget):
 
         self._setup_window()
         self._build_ui()
+        self._apply_perf_visibility()
         self._apply_theme()
         self._connect_signals()
         self._start_services()
         self._switch_tab(self.TAB_WIDGETS)
         self._stats.fullscreen_active = self._sys_mon.has_fullscreen_window(0)
+        self._stats.game_fullscreen_active = self._sys_mon.is_foreground_fullscreen_game(0)
+        self._sync_click_through()
         self._set_mode(self._rest_mode(), animate=False)
 
     # ---------------- Window & Painting ----------------
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        self._set_win32_click_through(self._click_through_active)
+
+    def _should_lock_click_through(self) -> bool:
+        return bool(
+            self.cfg.game_click_through
+            and self._stats.game_fullscreen_active
+            and self._mode != self.MODE_EXPANDED
+        )
+
+    def _set_win32_click_through(self, enabled: bool) -> None:
+        if os.name != "nt":
+            return
+        if not self.testAttribute(Qt.WidgetAttribute.WA_WState_Created) and not self.isVisible():
+            return
+        try:
+            hwnd = int(self.winId())
+            if not hwnd:
+                return
+            user32 = ctypes.WinDLL("user32", use_last_error=True)
+            GWL_EXSTYLE = -20
+            WS_EX_TRANSPARENT = 0x00000020
+            SWP_NOMOVE = 0x0002
+            SWP_NOSIZE = 0x0001
+            SWP_NOZORDER = 0x0004
+            SWP_NOACTIVATE = 0x0010
+            SWP_FRAMECHANGED = 0x0020
+            style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+            new_style = (style | WS_EX_TRANSPARENT) if enabled else (style & ~WS_EX_TRANSPARENT)
+            if new_style != style:
+                user32.SetWindowLongW(hwnd, GWL_EXSTYLE, new_style)
+                user32.SetWindowPos(
+                    hwnd,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                )
+        except Exception:
+            pass
+
+    def _sync_click_through(self) -> None:
+        want = self._should_lock_click_through()
+        if want == self._click_through_active:
+            return
+        self._click_through_active = want
+        self._set_win32_click_through(want)
 
     def _setup_window(self) -> None:
         self.setWindowTitle("Pixo")
@@ -712,27 +767,40 @@ class NotchWindow(QWidget):
 
         self._root.addWidget(self._compact_w)
 
-        # 2. Slim Gaming Strip Widget
+        # 2. Customizable Performance Overlay Strip (MODE_SLIM)
         self._slim_w = QWidget()
         self._slim_w.setVisible(False)
         s_lay = QHBoxLayout(self._slim_w)
-        s_lay.setContentsMargins(8, 0, 8, 0)
-        s_lay.setSpacing(10)
+        s_lay.setContentsMargins(10, 0, 10, 0)
+        s_lay.setSpacing(8)
 
-        self._slim_cpu = QLabel("CPU 0%")
-        self._slim_ram = QLabel("RAM 0%")
-        self._slim_net = QLabel("↓ 0 KB/s")
-        self._slim_media = QLabel("")
-        self._slim_media.setMaximumWidth(100)
+        self._slim_cpu = QLabel("CPU --%")
+        self._slim_ram = QLabel("RAM --%")
+        self._slim_gpu = QLabel("GPU --%")
+        self._slim_fps = QLabel("FPS -- · --ms")
+        self._slim_cpu_temp = QLabel("CPU --°C")
+        self._slim_gpu_temp = QLabel("GPU --°C")
         self._slim_clock = QLabel("12:00")
-        for lbl in (self._slim_cpu, self._slim_ram, self._slim_net, self._slim_clock):
-            lbl.setStyleSheet("font-size: 10px; font-weight: 600;")
-        self._slim_media.setObjectName("muted")
+        self._slim_empty = QLabel("PERF")
+        for lbl in (
+            self._slim_cpu,
+            self._slim_ram,
+            self._slim_gpu,
+            self._slim_fps,
+            self._slim_cpu_temp,
+            self._slim_gpu_temp,
+            self._slim_clock,
+            self._slim_empty,
+        ):
+            lbl.setStyleSheet("font-size: 10px; font-weight: 700;")
         s_lay.addWidget(self._slim_cpu)
         s_lay.addWidget(self._slim_ram)
-        s_lay.addWidget(self._slim_net)
+        s_lay.addWidget(self._slim_gpu)
+        s_lay.addWidget(self._slim_fps)
+        s_lay.addWidget(self._slim_cpu_temp)
+        s_lay.addWidget(self._slim_gpu_temp)
         s_lay.addStretch()
-        s_lay.addWidget(self._slim_media)
+        s_lay.addWidget(self._slim_empty)
         s_lay.addWidget(self._slim_clock)
         self._root.addWidget(self._slim_w)
 
@@ -1262,7 +1330,7 @@ class NotchWindow(QWidget):
         self._tile_mic = self._make_tile("Mic (All)", "Active", self.toggle_mic_mute)
         self._tile_spk = self._make_tile("Sound", "On", self._toggle_spk_mute)
         self._tile_dnd = self._make_tile("Focus", "Off", self._toggle_dnd)
-        self._tile_slim = self._make_tile("Slim HUD", "Off", self.toggle_slim_mode)
+        self._tile_slim = self._make_tile("Perf Overlay", "Off", self.toggle_slim_mode)
         self._tile_theme = self._make_tile("Theme", self._theme.name, self._cycle_theme)
         self._tile_mic_apps = self._make_tile("Mic Apps", "0 active", lambda: self._switch_tab(self.TAB_TEST))
 
@@ -1707,25 +1775,70 @@ class NotchWindow(QWidget):
         self._chk_autohide.stateChanged.connect(self._on_toggles_changed)
         form.addWidget(self._chk_autohide, 5, 0, 1, 2)
 
-        self._chk_gaming = QCheckBox("Show CPU/RAM strip in fullscreen instead")
+        self._chk_gaming = QCheckBox("Auto Performance Overlay in fullscreen games")
         self._chk_gaming.setChecked(self.cfg.auto_gaming_strip)
         self._chk_gaming.stateChanged.connect(self._on_toggles_changed)
         form.addWidget(self._chk_gaming, 6, 0, 1, 2)
 
+        self._chk_game_lock = QCheckBox("Click-through lock in fullscreen windowed games")
+        self._chk_game_lock.setChecked(self.cfg.game_click_through)
+        self._chk_game_lock.stateChanged.connect(self._on_toggles_changed)
+        form.addWidget(self._chk_game_lock, 7, 0, 1, 2)
+
+        perf_hdr = QLabel("Performance Overlay Metrics")
+        perf_hdr.setObjectName("muted")
+        perf_hdr.setStyleSheet("font-size: 10px; font-weight: 700; padding-top: 2px;")
+        form.addWidget(perf_hdr, 8, 0, 1, 2)
+
+        perf_grid = QGridLayout()
+        perf_grid.setContentsMargins(0, 0, 0, 2)
+        perf_grid.setHorizontalSpacing(8)
+        perf_grid.setVerticalSpacing(2)
+
+        self._chk_perf_cpu = QCheckBox("CPU %")
+        self._chk_perf_cpu.setChecked(self.cfg.perf_show_cpu)
+        self._chk_perf_ram = QCheckBox("RAM %")
+        self._chk_perf_ram.setChecked(self.cfg.perf_show_ram)
+        self._chk_perf_gpu = QCheckBox("GPU %")
+        self._chk_perf_gpu.setChecked(self.cfg.perf_show_gpu)
+        self._chk_perf_fps = QCheckBox("FPS / ms")
+        self._chk_perf_fps.setChecked(self.cfg.perf_show_fps)
+        self._chk_perf_cput = QCheckBox("CPU °C")
+        self._chk_perf_cput.setChecked(self.cfg.perf_show_cpu_temp)
+        self._chk_perf_gput = QCheckBox("GPU °C")
+        self._chk_perf_gput.setChecked(self.cfg.perf_show_gpu_temp)
+        self._chk_perf_clock = QCheckBox("Clock")
+        self._chk_perf_clock.setChecked(self.cfg.perf_show_clock)
+
+        for col_idx, chk in enumerate(
+            (
+                self._chk_perf_cpu,
+                self._chk_perf_ram,
+                self._chk_perf_gpu,
+                self._chk_perf_fps,
+                self._chk_perf_cput,
+                self._chk_perf_gput,
+                self._chk_perf_clock,
+            )
+        ):
+            chk.stateChanged.connect(self._on_toggles_changed)
+            perf_grid.addWidget(chk, col_idx // 4, col_idx % 4)
+        form.addLayout(perf_grid, 9, 0, 1, 2)
+
         self._chk_viz = QCheckBox("Live WASAPI audio visualizer bars")
         self._chk_viz.setChecked(self.cfg.enable_audio_visualizer)
         self._chk_viz.stateChanged.connect(self._on_toggles_changed)
-        form.addWidget(self._chk_viz, 7, 0, 1, 2)
+        form.addWidget(self._chk_viz, 10, 0, 1, 2)
 
         self._chk_startup = QCheckBox("Launch Pixo when Windows starts")
         self._chk_startup.setChecked(self.cfg.launch_at_startup)
         self._chk_startup.toggled.connect(self._on_startup_toggled)
-        form.addWidget(self._chk_startup, 8, 0, 1, 2)
+        form.addWidget(self._chk_startup, 11, 0, 1, 2)
 
         self._lbl_own_ram = QLabel("Pixo RAM: -- MB (Task Manager: pythonw.exe)")
         self._lbl_own_ram.setObjectName("muted")
         self._lbl_own_ram.setStyleSheet("font-size: 10px; padding-top: 2px;")
-        form.addWidget(self._lbl_own_ram, 9, 0, 1, 2)
+        form.addWidget(self._lbl_own_ram, 12, 0, 1, 2)
 
         scroll.setWidget(inner)
         outer = QVBoxLayout(w)
@@ -1779,6 +1892,7 @@ class NotchWindow(QWidget):
         self._stats_worker.stats_ready.connect(self._on_stats_ready)
         self._stats_worker.audio_changed.connect(self._on_audio_changed)
         self._stats_worker.fullscreen_changed.connect(self._on_fullscreen_changed)
+        self._stats_worker.game_fullscreen_changed.connect(self._on_game_fullscreen_changed)
         self._stats_worker.start()
 
         self._tick_timer = QTimer(self)
@@ -1858,12 +1972,50 @@ class NotchWindow(QWidget):
             return self.MODE_TOAST
         if self._timer_running or self._capture.is_recording or self._vol_hud_active or self._drag_hover:
             return self.MODE_COMPACT
+        if self._stats.game_fullscreen_active and self.cfg.auto_gaming_strip:
+            return self.MODE_SLIM
         if self._stats.fullscreen_active:
             if self.cfg.auto_hide_idle:
                 return self.MODE_HIDDEN
             if self.cfg.auto_gaming_strip:
                 return self.MODE_SLIM
         return self.MODE_COMPACT
+
+    def _apply_perf_visibility(self) -> None:
+        self._slim_cpu.setVisible(self.cfg.perf_show_cpu)
+        self._slim_ram.setVisible(self.cfg.perf_show_ram)
+        self._slim_gpu.setVisible(self.cfg.perf_show_gpu)
+        self._slim_fps.setVisible(self.cfg.perf_show_fps)
+        self._slim_cpu_temp.setVisible(self.cfg.perf_show_cpu_temp)
+        self._slim_gpu_temp.setVisible(self.cfg.perf_show_gpu_temp)
+        self._slim_clock.setVisible(self.cfg.perf_show_clock)
+        any_on = any(
+            (
+                self.cfg.perf_show_cpu,
+                self.cfg.perf_show_ram,
+                self.cfg.perf_show_gpu,
+                self.cfg.perf_show_fps,
+                self.cfg.perf_show_cpu_temp,
+                self.cfg.perf_show_gpu_temp,
+                self.cfg.perf_show_clock,
+            )
+        )
+        self._slim_empty.setVisible(not any_on)
+
+    def _perf_overlay_width(self) -> int:
+        items = [
+            (self.cfg.perf_show_cpu, 58),
+            (self.cfg.perf_show_ram, 58),
+            (self.cfg.perf_show_gpu, 58),
+            (self.cfg.perf_show_fps, 100),
+            (self.cfg.perf_show_cpu_temp, 62),
+            (self.cfg.perf_show_gpu_temp, 62),
+            (self.cfg.perf_show_clock, 40),
+        ]
+        widths = [w for on, w in items if on]
+        if not widths:
+            return 140
+        return max(140, sum(widths) + 8 * max(0, len(widths) - 1) + 40)
 
     def _target_rect(self, mode: str) -> QRect:
         screens = QGuiApplication.screens()
@@ -1881,7 +2033,7 @@ class NotchWindow(QWidget):
             w = self.cfg.expanded_width
             h = 166 if self._current_tab == self.TAB_MEDIA else self.cfg.expanded_height
         elif mode == self.MODE_SLIM:
-            w, h = 340, 26
+            w, h = self._perf_overlay_width(), 28
         else:
             if self._vol_hud_active:
                 w = 216
@@ -2093,6 +2245,7 @@ class NotchWindow(QWidget):
         elif self._current_tab == self.TAB_AI:
             self._ai_svc.refresh_async()
         self._update_tint_target()
+        self._sync_click_through()
 
         if not animate:
             self._reposition(animate=False)
@@ -2106,6 +2259,8 @@ class NotchWindow(QWidget):
             self._start_morph_to(mode, dur_s)
 
     def _check_top_edge_hover(self) -> None:
+        if self._click_through_active:
+            return
         if self._mode != self.MODE_HIDDEN:
             self._edge_sensor.stop()
             return
@@ -2119,6 +2274,9 @@ class NotchWindow(QWidget):
             self._set_mode(self.MODE_EXPANDED)
 
     def enterEvent(self, event) -> None:
+        if self._click_through_active:
+            event.ignore()
+            return
         self._hover_active = True
         self._collapse_timer.stop()
         if self._mode == self.MODE_HIDDEN:
@@ -2158,6 +2316,9 @@ class NotchWindow(QWidget):
             self._collapse_timer.stop()
 
     def mousePressEvent(self, event) -> None:
+        if self._click_through_active:
+            event.ignore()
+            return
         if event.button() == Qt.MouseButton.LeftButton:
             if self._mode == self.MODE_TOAST:
                 item = self._active_toast_item
@@ -2175,6 +2336,8 @@ class NotchWindow(QWidget):
         super().mousePressEvent(event)
 
     def _on_hover_expand(self) -> None:
+        if self._click_through_active:
+            return
         if self._hover_active and self._mode in (self.MODE_COMPACT, self.MODE_HIDDEN):
             self._set_mode(self.MODE_EXPANDED)
 
@@ -2199,7 +2362,7 @@ class NotchWindow(QWidget):
         self._pinned = False
         self._btn_pin.setText("Pin")
         self._tile_slim.setProperty("active", "true" if self._manual_slim else "false")
-        self._tile_slim.setText(f"Slim HUD\n{'On' if self._manual_slim else 'Off'}")
+        self._tile_slim.setText(f"Perf Overlay\n{'On' if self._manual_slim else 'Off'}")
         self._apply_theme()
         self._set_mode(self.MODE_SLIM if self._manual_slim else self.MODE_COMPACT)
 
@@ -2393,6 +2556,22 @@ class NotchWindow(QWidget):
         if want != self._mode:
             self._set_mode(want)
 
+    def _on_game_fullscreen_changed(self, active: bool) -> None:
+        self._stats.game_fullscreen_active = active
+        if active and self.cfg.game_click_through:
+            self._hover_active = False
+            self._expand_delay_timer.stop()
+            self._collapse_timer.stop()
+            if self._mode == self.MODE_EXPANDED:
+                self._pinned = False
+                self._btn_pin.setText("Pin")
+                self._set_mode(self._rest_mode())
+        if not self._manual_slim and self._mode not in (self.MODE_EXPANDED, self.MODE_TOAST):
+            want = self._rest_mode()
+            if want != self._mode:
+                self._set_mode(want)
+        self._sync_click_through()
+
     def _on_stats_ready(self, stats: SystemStats, own_ram_mb: float) -> None:
         self._stats = stats
         if own_ram_mb > 0:
@@ -2439,8 +2618,25 @@ class NotchWindow(QWidget):
 
         self._slim_cpu.setText(f"CPU {self._stats.cpu_pct:.0f}%")
         self._slim_ram.setText(f"RAM {self._stats.ram_pct:.0f}%")
-        self._slim_net.setText(f"↓ {self._stats.net_down_kbps:.0f} KB/s")
-        self._slim_media.setText(self._media.title[:18] if self._media.active else "")
+        self._slim_gpu.setText(
+            f"GPU {self._stats.gpu_pct:.0f}%" if self._stats.gpu_pct is not None else "GPU --%"
+        )
+        if self._stats.fps is not None and self._stats.fps > 0:
+            ft = (
+                self._stats.frametime_ms
+                if (self._stats.frametime_ms is not None and self._stats.frametime_ms > 0)
+                else (1000.0 / self._stats.fps)
+            )
+            self._slim_fps.setText(f"{self._stats.fps:.0f} FPS · {ft:.1f}ms")
+        else:
+            self._slim_fps.setText("FPS -- · --ms")
+        self._slim_cpu_temp.setText(
+            f"CPU {self._stats.cpu_temp_c:.0f}°C" if self._stats.cpu_temp_c is not None else "CPU --°C"
+        )
+        self._slim_gpu_temp.setText(
+            f"GPU {self._stats.gpu_temp_c:.0f}°C" if self._stats.gpu_temp_c is not None else "GPU --°C"
+        )
+        self._sync_click_through()
 
         if self._mode not in (self.MODE_EXPANDED, self.MODE_TOAST) and not self._manual_slim:
             want = self._rest_mode()
@@ -3338,10 +3534,22 @@ class NotchWindow(QWidget):
     def _on_toggles_changed(self) -> None:
         self.cfg.auto_hide_idle = self._chk_autohide.isChecked()
         self.cfg.auto_gaming_strip = self._chk_gaming.isChecked()
+        self.cfg.game_click_through = self._chk_game_lock.isChecked()
+        self.cfg.perf_show_cpu = self._chk_perf_cpu.isChecked()
+        self.cfg.perf_show_ram = self._chk_perf_ram.isChecked()
+        self.cfg.perf_show_gpu = self._chk_perf_gpu.isChecked()
+        self.cfg.perf_show_fps = self._chk_perf_fps.isChecked()
+        self.cfg.perf_show_cpu_temp = self._chk_perf_cput.isChecked()
+        self.cfg.perf_show_gpu_temp = self._chk_perf_gput.isChecked()
+        self.cfg.perf_show_clock = self._chk_perf_clock.isChecked()
         self.cfg.enable_audio_visualizer = self._chk_viz.isChecked()
         self._audio_viz.set_enabled(self.cfg.enable_audio_visualizer)
         if self.cfg.enable_audio_visualizer:
             self._audio_viz.start()
+        self._apply_perf_visibility()
+        self._sync_click_through()
+        if self._mode == self.MODE_SLIM:
+            self._reposition(animate=True)
         save_config(self.cfg)
 
     def _on_startup_toggled(self, checked: bool) -> None:
