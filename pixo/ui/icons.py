@@ -2,8 +2,22 @@
 
 from __future__ import annotations
 
-from PyQt6.QtCore import QPointF, QRectF, Qt
-from PyQt6.QtGui import QColor, QIcon, QPainter, QPainterPath, QPen, QPixmap
+import math
+from functools import lru_cache
+from pathlib import Path
+from typing import Optional
+
+from PyQt6.QtCore import QFileInfo, QPointF, QRectF, Qt
+from PyQt6.QtGui import (
+    QColor,
+    QIcon,
+    QLinearGradient,
+    QPainter,
+    QPainterPath,
+    QPen,
+    QPixmap,
+)
+from PyQt6.QtWidgets import QFileIconProvider
 
 
 def draw_icon(kind: str, color: str = "#CBD5E1", size: int = 20) -> QIcon:
@@ -158,3 +172,257 @@ def draw_icon(kind: str, color: str = "#CBD5E1", size: int = 20) -> QIcon:
 
     p.end()
     return QIcon(pix)
+
+
+def _exe_icon_pixmap(app_raw: str, target_px: int) -> Optional[QPixmap]:
+    """Best-effort extract real Windows executable icon when source matches a running process."""
+    if not app_raw:
+        return None
+    stem = app_raw.split("!")[0].strip().lower()
+    if stem.endswith(".exe"):
+        stem = stem[:-4]
+    if not stem:
+        return None
+    try:
+        import psutil
+
+        exe_path = ""
+        for proc in psutil.process_iter(["name", "exe"]):
+            pname = (proc.info.get("name") or "").lower()
+            pexe = proc.info.get("exe") or ""
+            if pexe and (pname == f"{stem}.exe" or pname == stem or stem in pname):
+                exe_path = pexe
+                break
+        if exe_path and Path(exe_path).exists():
+            icon = QFileIconProvider().icon(QFileInfo(exe_path))
+            if not icon.isNull():
+                pix = icon.pixmap(target_px, target_px)
+                if not pix.isNull():
+                    return pix
+    except Exception:
+        pass
+    return None
+
+
+@lru_cache(maxsize=32)
+def draw_app_badge(
+    app_name: str,
+    app_raw: str = "",
+    size: int = 22,
+    border_color: str = "#0B0C10",
+) -> QPixmap:
+    """Render a crisp HiDPI circular app logo badge for media source overlay."""
+    scale = 4
+    s = size * scale
+    pix = QPixmap(s, s)
+    pix.fill(Qt.GlobalColor.transparent)
+
+    p = QPainter(pix)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+
+    pad = 1.6 * scale
+    rect = QRectF(pad, pad, s - 2 * pad, s - 2 * pad)
+    cx = s / 2.0
+    cy = s / 2.0
+    r = (s - 2 * pad) / 2.0
+
+    key = f"{app_name} {app_raw}".lower()
+
+    def _clip_circle() -> None:
+        clip = QPainterPath()
+        clip.addEllipse(rect)
+        p.setClipPath(clip)
+
+    def _paint_bg(color: str) -> None:
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(color))
+        p.drawEllipse(rect)
+
+    if "spotify" in key:
+        _paint_bg("#1DB954")
+        p.save()
+        p.translate(cx, cy)
+        p.rotate(-10.0)
+        pen = QPen(QColor("#0A0D0B"), s * 0.088, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
+        p.setPen(pen)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        for y_off, span, bend in (
+            (-r * 0.22, r * 0.56, r * 0.28),
+            (r * 0.06, r * 0.45, r * 0.22),
+            (r * 0.32, r * 0.34, r * 0.16),
+        ):
+            arc = QPainterPath()
+            arc.moveTo(-span, y_off)
+            arc.quadTo(0.0, y_off - bend, span, y_off)
+            p.drawPath(arc)
+        p.restore()
+    elif "apple" in key or "itunes" in key:
+        grad = QLinearGradient(0, 0, 0, s)
+        grad.setColorAt(0.0, QColor("#FA576C"))
+        grad.setColorAt(1.0, QColor("#E61938"))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(grad)
+        p.drawEllipse(rect)
+        p.setBrush(QColor("#FFFFFF"))
+        p.drawEllipse(QPointF(cx - r * 0.28, cy + r * 0.32), r * 0.18, r * 0.13)
+        p.drawEllipse(QPointF(cx + r * 0.24, cy + r * 0.22), r * 0.18, r * 0.13)
+        p.setPen(QPen(QColor("#FFFFFF"), s * 0.075, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        p.drawLine(QPointF(cx - r * 0.14, cy + r * 0.28), QPointF(cx - r * 0.14, cy - r * 0.30))
+        p.drawLine(QPointF(cx + r * 0.38, cy + r * 0.18), QPointF(cx + r * 0.38, cy - r * 0.40))
+        p.setPen(QPen(QColor("#FFFFFF"), s * 0.11, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        p.drawLine(QPointF(cx - r * 0.14, cy - r * 0.30), QPointF(cx + r * 0.38, cy - r * 0.40))
+    elif "youtube" in key or "ytmusic" in key:
+        _paint_bg("#FF0033")
+        tri = QPainterPath()
+        tri.moveTo(cx - r * 0.24, cy - r * 0.36)
+        tri.lineTo(cx + r * 0.42, cy)
+        tri.lineTo(cx - r * 0.24, cy + r * 0.36)
+        tri.closeSubpath()
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor("#FFFFFF"))
+        p.drawPath(tri)
+    elif "chrome" in key:
+        p.save()
+        _clip_circle()
+        p.setPen(Qt.PenStyle.NoPen)
+        for start_deg, col in ((30, "#EA4335"), (150, "#34A853"), (270, "#FBBC05")):
+            wedge = QPainterPath()
+            wedge.moveTo(cx, cy)
+            wedge.arcTo(rect, start_deg, 120)
+            wedge.closeSubpath()
+            p.setBrush(QColor(col))
+            p.drawPath(wedge)
+        p.setBrush(QColor("#FFFFFF"))
+        p.drawEllipse(QPointF(cx, cy), r * 0.46, r * 0.46)
+        p.setBrush(QColor("#1A73E8"))
+        p.drawEllipse(QPointF(cx, cy), r * 0.34, r * 0.34)
+        p.restore()
+    elif "brave" in key:
+        grad = QLinearGradient(0, 0, s, s)
+        grad.setColorAt(0.0, QColor("#FF5500"))
+        grad.setColorAt(1.0, QColor("#E0204E"))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(grad)
+        p.drawEllipse(rect)
+        shield = QPainterPath()
+        shield.moveTo(cx - r * 0.44, cy - r * 0.34)
+        shield.lineTo(cx, cy - r * 0.50)
+        shield.lineTo(cx + r * 0.44, cy - r * 0.34)
+        shield.lineTo(cx + r * 0.34, cy + r * 0.18)
+        shield.lineTo(cx, cy + r * 0.50)
+        shield.lineTo(cx - r * 0.34, cy + r * 0.18)
+        shield.closeSubpath()
+        p.setBrush(QColor("#FFFFFF"))
+        p.drawPath(shield)
+        inner = QPainterPath()
+        inner.moveTo(cx - r * 0.18, cy - r * 0.14)
+        inner.lineTo(cx + r * 0.18, cy - r * 0.14)
+        inner.lineTo(cx, cy + r * 0.20)
+        inner.closeSubpath()
+        p.setBrush(QColor("#FB542B"))
+        p.drawPath(inner)
+    elif "edge" in key or "msedge" in key:
+        grad = QLinearGradient(0, 0, s, s)
+        grad.setColorAt(0.0, QColor("#0C59A4"))
+        grad.setColorAt(0.55, QColor("#1E9CE6"))
+        grad.setColorAt(1.0, QColor("#38D69B"))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(grad)
+        p.drawEllipse(rect)
+        swirl = QPainterPath()
+        swirl.moveTo(cx + r * 0.46, cy - r * 0.08)
+        swirl.cubicTo(cx + r * 0.36, cy - r * 0.62, cx - r * 0.46, cy - r * 0.54, cx - r * 0.52, cy + r * 0.06)
+        swirl.cubicTo(cx - r * 0.54, cy + r * 0.52, cx + r * 0.18, cy + r * 0.60, cx + r * 0.44, cy + r * 0.24)
+        p.setPen(QPen(QColor("#FFFFFF"), s * 0.10, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawPath(swirl)
+    elif "firefox" in key:
+        grad = QLinearGradient(0, 0, s, s)
+        grad.setColorAt(0.0, QColor("#FF9436"))
+        grad.setColorAt(0.55, QColor("#FF4A4A"))
+        grad.setColorAt(1.0, QColor("#9059FF"))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(grad)
+        p.drawEllipse(rect)
+        p.setBrush(QColor("#3B1F8E"))
+        p.drawEllipse(QPointF(cx + r * 0.05, cy + r * 0.06), r * 0.44, r * 0.44)
+        flame = QPainterPath()
+        flame.moveTo(cx - r * 0.46, cy + r * 0.04)
+        flame.cubicTo(cx - r * 0.48, cy - r * 0.52, cx + r * 0.08, cy - r * 0.62, cx + r * 0.36, cy - r * 0.28)
+        flame.cubicTo(cx + r * 0.06, cy - r * 0.34, cx - r * 0.22, cy - r * 0.14, cx - r * 0.22, cy + r * 0.14)
+        flame.closeSubpath()
+        p.setBrush(QColor("#FFC845"))
+        p.drawPath(flame)
+    elif "vlc" in key:
+        _paint_bg("#FF7A00")
+        cone = QPainterPath()
+        cone.moveTo(cx - r * 0.12, cy - r * 0.48)
+        cone.lineTo(cx + r * 0.12, cy - r * 0.48)
+        cone.lineTo(cx + r * 0.44, cy + r * 0.42)
+        cone.lineTo(cx - r * 0.44, cy + r * 0.42)
+        cone.closeSubpath()
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor("#FFFFFF"))
+        p.drawPath(cone)
+        p.setBrush(QColor("#FF7A00"))
+        p.drawRect(QRectF(cx - r * 0.24, cy - r * 0.16, r * 0.48, r * 0.18))
+        p.drawRect(QRectF(cx - r * 0.36, cy + r * 0.18, r * 0.72, r * 0.16))
+    elif "discord" in key:
+        _paint_bg("#5865F2")
+        visor = QPainterPath()
+        visor.addRoundedRect(QRectF(cx - r * 0.48, cy - r * 0.30, r * 0.96, r * 0.60), r * 0.26, r * 0.26)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor("#FFFFFF"))
+        p.drawPath(visor)
+        p.setBrush(QColor("#5865F2"))
+        p.drawEllipse(QPointF(cx - r * 0.20, cy), r * 0.12, r * 0.14)
+        p.drawEllipse(QPointF(cx + r * 0.20, cy), r * 0.12, r * 0.14)
+    elif "tidal" in key:
+        _paint_bg("#0D1017")
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor("#FFFFFF"))
+        d = r * 0.18
+        for dx, dy in ((-d * 1.45, -d * 0.55), (0.0, -d * 0.55), (d * 1.45, -d * 0.55), (0.0, d * 0.90)):
+            diamond = QPainterPath()
+            diamond.moveTo(cx + dx, cy + dy - d * 0.75)
+            diamond.lineTo(cx + dx + d * 0.75, cy + dy)
+            diamond.lineTo(cx + dx, cy + dy + d * 0.75)
+            diamond.lineTo(cx + dx - d * 0.75, cy + dy)
+            diamond.closeSubpath()
+            p.drawPath(diamond)
+    elif "soundcloud" in key:
+        _paint_bg("#FF5500")
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor("#FFFFFF"))
+        p.drawRoundedRect(QRectF(cx - r * 0.48, cy - r * 0.02, r * 0.96, r * 0.34), r * 0.17, r * 0.17)
+        p.drawEllipse(QPointF(cx + r * 0.08, cy - r * 0.10), r * 0.28, r * 0.28)
+        p.drawEllipse(QPointF(cx - r * 0.20, cy - r * 0.02), r * 0.20, r * 0.20)
+    else:
+        exe_pix = _exe_icon_pixmap(app_raw, s)
+        if exe_pix is not None:
+            _paint_bg("#11151F")
+            p.save()
+            _clip_circle()
+            inset = int(pad + s * 0.08)
+            inner_rect = QRectF(inset, inset, s - 2 * inset, s - 2 * inset).toRect()
+            p.drawPixmap(inner_rect, exe_pix)
+            p.restore()
+        else:
+            _paint_bg("#1E293B")
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor("#FFFFFF"))
+            p.drawEllipse(QPointF(cx - r * 0.14, cy + r * 0.24), r * 0.20, r * 0.15)
+            p.setPen(QPen(QColor("#FFFFFF"), s * 0.085, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            p.drawLine(QPointF(cx + r * 0.02, cy + r * 0.20), QPointF(cx + r * 0.02, cy - r * 0.36))
+            p.drawLine(QPointF(cx + r * 0.02, cy - r * 0.36), QPointF(cx + r * 0.34, cy - r * 0.20))
+
+    # Crisp circular outer ring separating badge from album artwork
+    p.setClipping(False)
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.setPen(QPen(QColor(border_color), 1.6 * scale))
+    p.drawEllipse(rect)
+    p.end()
+
+    pix.setDevicePixelRatio(float(scale))
+    return pix

@@ -84,7 +84,7 @@ from pixo.services.system_stats import (
     set_power_profile,
 )
 from pixo.services.wifi_share import WifiShareServer
-from pixo.ui.icons import draw_icon
+from pixo.ui.icons import draw_app_badge, draw_icon
 from pixo.ui.pixel_pets import PET_LABELS, PixelPetWidget
 from pixo.ui.themes import THEMES, build_stylesheet, get_theme
 from pixo.ui.widgets import (
@@ -961,13 +961,11 @@ class NotchWindow(QWidget):
         self._m_art.setStyleSheet(
             "background: rgba(255,255,255,0.10); border-radius: 14px; font-size: 24px;"
         )
-        self._m_app_badge = QLabel("♪", art_wrap)
-        self._m_app_badge.setGeometry(40, 40, 20, 20)
+        self._m_app_badge = QLabel(art_wrap)
+        self._m_app_badge.setGeometry(39, 39, 22, 22)
         self._m_app_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._m_app_badge.setStyleSheet(
-            "background: #111318; color: #FFFFFF; border: 2px solid #0B0C10; "
-            "border-radius: 10px; font-size: 9px; font-weight: 800;"
-        )
+        self._m_app_badge.setStyleSheet("background: transparent; border: none; padding: 0;")
+        self._m_app_badge.setVisible(False)
         top.addWidget(art_wrap)
 
         meta = QVBoxLayout()
@@ -2465,17 +2463,13 @@ class NotchWindow(QWidget):
             rem = max(0, info.duration - info.position)
             self._m_dur.setText(f"-{_fmt_time(rem)}" if info.duration > 0 else "0:00")
 
-            # Source app badge on album art corner
-            app_d = info.app_display.lower()
-            if "spotify" in app_d:
-                self._m_app_badge.setText("SP")
-                self._m_app_badge.setStyleSheet("background:#1DB954;color:#000;border:2px solid #0B0C10;border-radius:10px;padding:0;font-size:8px;font-weight:800;")
-            elif "chrome" in app_d or "edge" in app_d or "brave" in app_d:
-                self._m_app_badge.setText("▶")
-                self._m_app_badge.setStyleSheet("background:#EF4444;color:#FFF;border:2px solid #0B0C10;border-radius:10px;padding:0;font-size:9px;font-weight:800;")
-            else:
-                self._m_app_badge.setText(info.app_display[:2].upper() or "♪")
-                self._m_app_badge.setStyleSheet("background:#1E293B;color:#FFF;border:2px solid #0B0C10;border-radius:10px;padding:0;font-size:8px;font-weight:800;")
+            # Source app logo badge on album art corner
+            badge_border = "#F4F6FA" if self._theme.is_light else "#0B0C10"
+            self._m_app_badge.setPixmap(
+                draw_app_badge(info.app_display, info.app, size=22, border_color=badge_border)
+            )
+            self._m_app_badge.setToolTip(info.app_display)
+            self._m_app_badge.setVisible(True)
 
             thumb_sig = zlib.crc32(info.thumbnail_b64.encode("ascii", "ignore")) if info.thumbnail_b64 else 0
             art_key = f"{info.title}|{info.artist}|{thumb_sig}"
@@ -2507,6 +2501,8 @@ class NotchWindow(QWidget):
             self._m_dur.setText("-0:00")
             self._m_art.clear()
             self._m_art.setText("♪")
+            self._m_app_badge.clear()
+            self._m_app_badge.setVisible(False)
             self._pill_art.clear()
             self._media_art_pix = None
             self._media_art_card_pix = None
@@ -3488,6 +3484,11 @@ class NotchWindow(QWidget):
         self._btn_m_vol.setIcon(draw_icon("volume", self._theme.text_secondary, 15))
         for i, btn in enumerate(self._nav_btns):
             btn.set_active(i == self._current_tab, self._theme.text_secondary, self._theme.text_primary)
+        if self._media.active and self._media.title:
+            badge_border = "#F4F6FA" if self._theme.is_light else "#0B0C10"
+            self._m_app_badge.setPixmap(
+                draw_app_badge(self._media.app_display, self._media.app, size=22, border_color=badge_border)
+            )
         self._update_tint_target()
         self.update()
 
