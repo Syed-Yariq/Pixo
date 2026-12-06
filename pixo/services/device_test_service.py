@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import array
+import math
 import threading
 import time
 from typing import TYPE_CHECKING, List, Optional, Tuple
@@ -56,20 +58,25 @@ class DeviceTestService(QObject):
         pa = None
         stream = None
         try:
-            import numpy as np
-
             self.test_status.emit(f"Playing {channel} audio test...")
             with PA_LOCK:
                 pa = pyaudio.PyAudio()
                 rate = 44100
                 dur = 0.75
-                t = np.linspace(0, dur, int(rate * dur), endpoint=False, dtype=np.float32)
-                env = np.sin(np.pi * t / dur) ** 0.7
-                tone = (0.32 * np.sin(2 * np.pi * 523.25 * t) + 0.18 * np.sin(2 * np.pi * 783.99 * t)) * env
-
-                left = tone if channel in ("left", "stereo") else np.zeros_like(tone)
-                right = tone if channel in ("right", "stereo") else np.zeros_like(tone)
-                stereo = np.column_stack((left, right)).astype(np.float32).tobytes()
+                total = int(rate * dur)
+                buf = array.array("f")
+                use_l = channel in ("left", "stereo")
+                use_r = channel in ("right", "stereo")
+                for i in range(total):
+                    t = i / rate
+                    env = math.pow(math.sin(math.pi * t / dur), 0.7)
+                    val = (
+                        0.32 * math.sin(2.0 * math.pi * 523.25 * t)
+                        + 0.18 * math.sin(2.0 * math.pi * 783.99 * t)
+                    ) * env
+                    buf.append(val if use_l else 0.0)
+                    buf.append(val if use_r else 0.0)
+                stereo = buf.tobytes()
 
                 stream = pa.open(format=pyaudio.paFloat32, channels=2, rate=rate, output=True)
             stream.write(stereo)
@@ -141,8 +148,6 @@ class DeviceTestService(QObject):
         pa = None
         stream = None
         try:
-            import numpy as np
-
             with PA_LOCK:
                 pa = pyaudio.PyAudio()
                 idx = self._mic_device_index
@@ -165,8 +170,13 @@ class DeviceTestService(QObject):
             smooth = 0.0
             while self._mic_running:
                 raw = stream.read(frames, exception_on_overflow=False)
-                samples = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
-                rms = float(np.sqrt(np.mean(samples * samples)))
+                samples = array.array("h")
+                samples.frombytes(raw)
+                if samples:
+                    sq = sum(s * s for s in samples) / (len(samples) * (32768.0 * 32768.0))
+                    rms = math.sqrt(sq)
+                else:
+                    rms = 0.0
                 lvl = min(1.0, rms * 5.0)
                 smooth = smooth * 0.55 + lvl * 0.45
                 self.mic_level_updated.emit(round(smooth, 3))
@@ -200,8 +210,6 @@ class DeviceTestService(QObject):
         in_stream = None
         out_stream = None
         try:
-            import numpy as np
-
             with PA_LOCK:
                 pa = pyaudio.PyAudio()
                 idx = device_index
@@ -227,8 +235,13 @@ class DeviceTestService(QObject):
             for _ in range(total_chunks):
                 raw = in_stream.read(frames, exception_on_overflow=False)
                 chunks.append(raw)
-                samples = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
-                self.mic_level_updated.emit(min(1.0, float(np.sqrt(np.mean(samples * samples))) * 5.0))
+                samples = array.array("h")
+                samples.frombytes(raw)
+                if samples:
+                    rms = math.sqrt(sum(s * s for s in samples) / (len(samples) * (32768.0 * 32768.0)))
+                else:
+                    rms = 0.0
+                self.mic_level_updated.emit(min(1.0, rms * 5.0))
             in_stream.stop_stream()
             in_stream.close()
             in_stream = None

@@ -1,0 +1,10 @@
+PyQt6>=6.6.0
+comtypes>=1.2.0
+
+# Optional extras (Pixo runs cleanly without them):
+# Live WASAPI audio spectrum visualizer & speaker/mic hardware tests:
+# PyAudioWPatch>=0.2.12.6
+#
+# H.264 MP4 screen recording (screenshots & color picker work natively via PyQt6):
+# av>=12.0.0
+# numpy>=1.26.0

@@ -7,11 +7,11 @@ import json
 import os
 import threading
 import time
+import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List
 
-import requests
 from PyQt6.QtCore import QObject, pyqtSignal
 
 
@@ -248,10 +248,11 @@ class AIUsageService(QObject):
 
     def _check_ollama(self) -> List[str]:
         try:
-            resp = requests.get("http://127.0.0.1:11434/api/ps", timeout=0.35)
-            if resp.status_code == 200:
-                models = resp.json().get("models") or []
-                return [str(m.get("name", "")) for m in models if m.get("name")]
+            with urllib.request.urlopen("http://127.0.0.1:11434/api/ps", timeout=0.35) as resp:
+                if getattr(resp, "status", 200) == 200:
+                    payload = json.loads(resp.read().decode("utf-8", errors="replace"))
+                    models = payload.get("models") or []
+                    return [str(m.get("name", "")) for m in models if m.get("name")]
         except Exception:
             pass
         return []

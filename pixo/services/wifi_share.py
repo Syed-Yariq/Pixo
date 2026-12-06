@@ -1,16 +1,53 @@
-"""Local Wi-Fi file transfer server (Flask) for Phone <-> PC Notch Shelf."""
+"""Local Wi-Fi file transfer server (stdlib http.server) for Phone <-> PC Notch Shelf."""
 
 from __future__ import annotations
 
 import html
+import json
+import mimetypes
 import os
+import re
 import secrets
 import socket
 import threading
+import urllib.parse
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Callable, List, Optional
+from typing import Callable, List, Optional, Tuple
 
 from pixo.config import get_shelf_dir
+
+
+def _safe_filename(raw: str) -> str:
+    name = os.path.basename(raw.replace("\\", "/")).strip()
+    name = re.sub(r"[^A-Za-z0-9._-]+", "_", name).strip("._")
+    return name or f"upload_{secrets.token_hex(3)}"
+
+
+def _parse_multipart(content_type: str, body: bytes) -> List[Tuple[str, bytes]]:
+    m = re.search(r'boundary=(?:"([^"]+)"|([^\s;]+))', content_type, re.IGNORECASE)
+    if not m:
+        return []
+    boundary = (m.group(1) or m.group(2)).encode("latin-1", errors="ignore")
+    delim = b"--" + boundary
+    out: List[Tuple[str, bytes]] = []
+    for part in body.split(delim):
+        if not part or part.startswith(b"--"):
+            continue
+        if part.startswith(b"\r\n"):
+            part = part[2:]
+        hdr_end = part.find(b"\r\n\r\n")
+        if hdr_end < 0:
+            continue
+        hdr_blob = part[:hdr_end].decode("utf-8", errors="replace")
+        payload = part[hdr_end + 4 :]
+        if payload.endswith(b"\r\n"):
+            payload = payload[:-2]
+        fn_match = re.search(r'filename="([^"]*)"', hdr_blob, re.IGNORECASE)
+        if fn_match and fn_match.group(1):
+            out.append((fn_match.group(1), payload))
+    return out
 
 
 def get_lan_ip() -> str:
@@ -131,78 +168,129 @@ class WifiShareServer:
         if self._server is not None:
             return self.url
 
-        from flask import Flask, abort, jsonify, request, send_file
-        from werkzeug.serving import WSGIRequestHandler, make_server
-        from werkzeug.utils import secure_filename
-
         shelf_dir = get_shelf_dir()
-        app = Flask("pixo_share")
         token = self._token
+        get_files = self._get_files
+        on_uploaded = self._on_file_uploaded
 
-        @app.get("/")
-        def index():
-            if request.args.get("t") != token:
-                abort(403)
-            files = [p for p in self._get_files() if os.path.isfile(p)]
-            rows = []
-            for idx, path in enumerate(files):
-                name = html.escape(os.path.basename(path))
-                try:
-                    sz = os.path.getsize(path)
-                    if sz < 1024:
-                        sz_str = f"{sz} B"
-                    elif sz < 1024 * 1024:
-                        sz_str = f"{sz / 1024:.1f} KB"
-                    else:
-                        sz_str = f"{sz / (1024 * 1024):.1f} MB"
-                except OSError:
-                    sz_str = ""
-                rows.append(
-                    f'<div class="item"><div style="min-width:0">'
-                    f'<div class="name">{name}</div><div class="meta">{sz_str}</div></div>'
-                    f'<a class="dl" href="/dl/{idx}?t={token}">Download</a></div>'
-                )
-            files_html = "".join(rows) if rows else '<p class="meta">Shelf is empty.</p>'
-            page = _MOBILE_HTML.replace("__FILES_HTML__", files_html).replace("__TOKEN__", token)
-            return page
-
-        @app.get("/dl/<int:idx>")
-        def download(idx: int):
-            if request.args.get("t") != token:
-                abort(403)
-            files = [p for p in self._get_files() if os.path.isfile(p)]
-            if idx < 0 or idx >= len(files):
-                abort(404)
-            return send_file(files[idx], as_attachment=True)
-
-        @app.post("/upload")
-        def upload():
-            if request.args.get("t") != token:
-                abort(403)
-            uploaded = request.files.getlist("files")
-            saved = []
-            for f in uploaded:
-                if not f.filename:
-                    continue
-                safe = secure_filename(f.filename) or f"upload_{secrets.token_hex(3)}"
-                target = shelf_dir / safe
-                stem, ext = target.stem, target.suffix
-                counter = 1
-                while target.exists():
-                    target = shelf_dir / f"{stem}_{counter}{ext}"
-                    counter += 1
-                f.save(str(target))
-                saved.append(str(target))
-                self._on_file_uploaded(str(target))
-            return jsonify({"saved": saved})
-
-        class _QuietHandler(WSGIRequestHandler):
-            def log_message(self, format, *args):
+        class _ShareHandler(BaseHTTPRequestHandler):
+            def log_message(self, format, *args) -> None:
                 return
 
-        self._server = make_server(
-            "0.0.0.0", 0, app, threaded=True, request_handler=_QuietHandler
-        )
+            def _check_token(self) -> Tuple[str, bool]:
+                parsed = urllib.parse.urlsplit(self.path)
+                qs = urllib.parse.parse_qs(parsed.query)
+                ok = (qs.get("t") or [""])[0] == token
+                return parsed.path, ok
+
+            def _send_bytes(
+                self, status: int, data: bytes, ctype: str = "text/html; charset=utf-8"
+            ) -> None:
+                self.send_response(status)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(data)
+
+            def do_GET(self) -> None:
+                path, ok = self._check_token()
+                if not ok:
+                    self._send_bytes(HTTPStatus.FORBIDDEN, b"Forbidden", "text/plain")
+                    return
+
+                if path == "/":
+                    files = [p for p in get_files() if os.path.isfile(p)]
+                    rows = []
+                    for idx, fpath in enumerate(files):
+                        name = html.escape(os.path.basename(fpath))
+                        try:
+                            sz = os.path.getsize(fpath)
+                            if sz < 1024:
+                                sz_str = f"{sz} B"
+                            elif sz < 1024 * 1024:
+                                sz_str = f"{sz / 1024:.1f} KB"
+                            else:
+                                sz_str = f"{sz / (1024 * 1024):.1f} MB"
+                        except OSError:
+                            sz_str = ""
+                        rows.append(
+                            f'<div class="item"><div style="min-width:0">'
+                            f'<div class="name">{name}</div><div class="meta">{sz_str}</div></div>'
+                            f'<a class="dl" href="/dl/{idx}?t={token}">Download</a></div>'
+                        )
+                    files_html = "".join(rows) if rows else '<p class="meta">Shelf is empty.</p>'
+                    page = (
+                        _MOBILE_HTML.replace("__FILES_HTML__", files_html)
+                        .replace("__TOKEN__", token)
+                        .encode("utf-8")
+                    )
+                    self._send_bytes(HTTPStatus.OK, page)
+                    return
+
+                if path.startswith("/dl/"):
+                    try:
+                        idx = int(path[4:])
+                    except ValueError:
+                        self._send_bytes(HTTPStatus.NOT_FOUND, b"Not found", "text/plain")
+                        return
+                    files = [p for p in get_files() if os.path.isfile(p)]
+                    if idx < 0 or idx >= len(files):
+                        self._send_bytes(HTTPStatus.NOT_FOUND, b"Not found", "text/plain")
+                        return
+                    target_path = Path(files[idx])
+                    ctype = mimetypes.guess_type(target_path.name)[0] or "application/octet-stream"
+                    try:
+                        sz = target_path.stat().st_size
+                        self.send_response(HTTPStatus.OK)
+                        self.send_header("Content-Type", ctype)
+                        self.send_header(
+                            "Content-Disposition",
+                            f'attachment; filename="{_safe_filename(target_path.name)}"',
+                        )
+                        self.send_header("Content-Length", str(sz))
+                        self.end_headers()
+                        with target_path.open("rb") as fp:
+                            while chunk := fp.read(65536):
+                                self.wfile.write(chunk)
+                    except OSError:
+                        self._send_bytes(HTTPStatus.NOT_FOUND, b"Read error", "text/plain")
+                    return
+
+                self._send_bytes(HTTPStatus.NOT_FOUND, b"Not found", "text/plain")
+
+            def do_POST(self) -> None:
+                path, ok = self._check_token()
+                if not ok:
+                    self._send_bytes(HTTPStatus.FORBIDDEN, b"Forbidden", "text/plain")
+                    return
+                if path != "/upload":
+                    self._send_bytes(HTTPStatus.NOT_FOUND, b"Not found", "text/plain")
+                    return
+
+                length = int(self.headers.get("Content-Length", "0") or 0)
+                if length <= 0:
+                    self._send_bytes(HTTPStatus.BAD_REQUEST, b"Empty upload", "text/plain")
+                    return
+                body = self.rfile.read(length)
+                ctype = self.headers.get("Content-Type", "")
+                saved = []
+                for raw_name, data in _parse_multipart(ctype, body):
+                    safe = _safe_filename(raw_name)
+                    target = shelf_dir / safe
+                    stem, ext = target.stem, target.suffix
+                    counter = 1
+                    while target.exists():
+                        target = shelf_dir / f"{stem}_{counter}{ext}"
+                        counter += 1
+                    target.write_bytes(data)
+                    saved.append(str(target))
+                    on_uploaded(str(target))
+                payload = json.dumps({"saved": saved}).encode("utf-8")
+                self._send_bytes(HTTPStatus.OK, payload, "application/json")
+
+        self._server = ThreadingHTTPServer(("0.0.0.0", 0), _ShareHandler)
+        self._server.daemon_threads = True
         self.port = self._server.server_port
         ip = get_lan_ip()
         self.url = f"http://{ip}:{self.port}/?t={token}"
@@ -214,6 +302,7 @@ class WifiShareServer:
         if self._server is not None:
             try:
                 self._server.shutdown()
+                self._server.server_close()
             except Exception:
                 pass
             self._server = None

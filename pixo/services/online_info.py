@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import json
 import re
 import threading
-from typing import List, Optional, Tuple
+import urllib.parse
+import urllib.request
+from typing import Any, Dict, List, Optional, Tuple
 
-import requests
 from PyQt6.QtCore import QObject, pyqtSignal
 
 
@@ -35,6 +37,17 @@ _WMO_ICONS = {
 _HEADERS = {"User-Agent": "PixoDesktop/1.0"}
 
 
+def _http_get_json(url: str, params: Optional[Dict[str, Any]] = None, timeout: float = 5.0) -> Tuple[int, Any]:
+    if params:
+        qs = urllib.parse.urlencode(params)
+        url = f"{url}{'&' if '?' in url else '?'}{qs}"
+    req = urllib.request.Request(url, headers=_HEADERS)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        status = getattr(resp, "status", 200)
+        body = resp.read().decode("utf-8", errors="replace")
+        return status, json.loads(body) if body else {}
+
+
 class OnlineInfoService(QObject):
     weather_updated = pyqtSignal(str, str)  # temp_str ("21°"), summary ("Clear · H 29° L 19°")
     lyrics_updated = pyqtSignal(str, list)  # track_key, List[Tuple[int_sec, str]]
@@ -50,11 +63,7 @@ class OnlineInfoService(QObject):
     def _geolocate_ip() -> Tuple[Optional[float], Optional[float], str]:
         # 1) ip-api.com (no key, reliable)
         try:
-            r = requests.get(
-                "http://ip-api.com/json/?fields=status,city,lat,lon",
-                headers=_HEADERS,
-                timeout=5,
-            ).json()
+            _, r = _http_get_json("http://ip-api.com/json/?fields=status,city,lat,lon", timeout=5)
             if r.get("status") == "success" and r.get("lat") is not None:
                 return float(r["lat"]), float(r["lon"]), str(r.get("city") or "Local")
         except Exception:
@@ -62,7 +71,7 @@ class OnlineInfoService(QObject):
 
         # 2) ipwho.is fallback
         try:
-            r = requests.get("https://ipwho.is/", headers=_HEADERS, timeout=5).json()
+            _, r = _http_get_json("https://ipwho.is/", timeout=5)
             if r.get("success", True) and r.get("latitude") is not None:
                 return float(r["latitude"]), float(r["longitude"]), str(r.get("city") or "Local")
         except Exception:
@@ -74,12 +83,11 @@ class OnlineInfoService(QObject):
             lat = lon = None
             place = city.strip()
             if place:
-                geo = requests.get(
+                _, geo = _http_get_json(
                     "https://geocoding-api.open-meteo.com/v1/search",
                     params={"name": place, "count": 1, "language": "en"},
-                    headers=_HEADERS,
                     timeout=5,
-                ).json()
+                )
                 results = geo.get("results") or []
                 if results:
                     lat = float(results[0]["latitude"])
@@ -94,7 +102,7 @@ class OnlineInfoService(QObject):
             if lat is None or lon is None:
                 return
 
-            w = requests.get(
+            _, w = _http_get_json(
                 "https://api.open-meteo.com/v1/forecast",
                 params={
                     "latitude": lat,
@@ -104,9 +112,8 @@ class OnlineInfoService(QObject):
                     "timezone": "auto",
                     "forecast_days": 1,
                 },
-                headers=_HEADERS,
                 timeout=5,
-            ).json()
+            )
 
             cur = w.get("current") or {}
             temp = cur.get("temperature_2m")
@@ -143,21 +150,23 @@ class OnlineInfoService(QObject):
             params = {"track_name": title}
             if artist:
                 params["artist_name"] = artist
-            resp = requests.get("https://lrclib.net/api/get", params=params, headers=_HEADERS, timeout=5)
-            if resp.status_code != 200:
-                search = requests.get(
+            data = {}
+            try:
+                status, resp_data = _http_get_json("https://lrclib.net/api/get", params=params, timeout=5)
+                if status == 200 and isinstance(resp_data, dict):
+                    data = resp_data
+            except Exception:
+                pass
+            if not data:
+                status, items = _http_get_json(
                     "https://lrclib.net/api/search",
                     params={"q": f"{artist} {title}".strip()},
-                    headers=_HEADERS,
                     timeout=5,
                 )
-                if search.status_code != 200:
+                if status != 200 or not isinstance(items, list):
                     self.lyrics_updated.emit(track_key, [])
                     return
-                items = search.json() or []
                 data = items[0] if items else {}
-            else:
-                data = resp.json() or {}
 
             synced = data.get("syncedLyrics") or ""
             lines: List[Tuple[int, str]] = []

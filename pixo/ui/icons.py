@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import ctypes
 import math
+from ctypes import wintypes
 from functools import lru_cache
 from pathlib import Path
 from typing import Optional
@@ -184,15 +186,47 @@ def _exe_icon_pixmap(app_raw: str, target_px: int) -> Optional[QPixmap]:
     if not stem:
         return None
     try:
-        import psutil
+        k32 = ctypes.windll.kernel32
+        snap = k32.CreateToolhelp32Snapshot(0x00000002, 0)
+        if not snap or snap == ctypes.c_void_p(-1).value:
+            return None
 
+        class _PE32(ctypes.Structure):
+            _fields_ = [
+                ("dwSize", wintypes.DWORD),
+                ("cntUsage", wintypes.DWORD),
+                ("th32ProcessID", wintypes.DWORD),
+                ("th32DefaultHeapID", ctypes.c_void_p),
+                ("th32ModuleID", wintypes.DWORD),
+                ("cntThreads", wintypes.DWORD),
+                ("th32ParentProcessID", wintypes.DWORD),
+                ("pcPriClassBase", wintypes.LONG),
+                ("dwFlags", wintypes.DWORD),
+                ("szExeFile", wintypes.WCHAR * 260),
+            ]
+
+        pe = _PE32()
+        pe.dwSize = ctypes.sizeof(_PE32)
         exe_path = ""
-        for proc in psutil.process_iter(["name", "exe"]):
-            pname = (proc.info.get("name") or "").lower()
-            pexe = proc.info.get("exe") or ""
-            if pexe and (pname == f"{stem}.exe" or pname == stem or stem in pname):
-                exe_path = pexe
-                break
+        try:
+            ok = k32.Process32FirstW(snap, ctypes.byref(pe))
+            while ok:
+                pname = (pe.szExeFile or "").lower()
+                if pname == f"{stem}.exe" or pname == stem or stem in pname:
+                    hp = k32.OpenProcess(0x1000, False, pe.th32ProcessID)  # PROCESS_QUERY_LIMITED_INFORMATION
+                    if hp:
+                        try:
+                            buf = ctypes.create_unicode_buffer(520)
+                            sz = wintypes.DWORD(520)
+                            if k32.QueryFullProcessImageNameW(hp, 0, buf, ctypes.byref(sz)):
+                                exe_path = buf.value
+                                break
+                        finally:
+                            k32.CloseHandle(hp)
+                ok = k32.Process32NextW(snap, ctypes.byref(pe))
+        finally:
+            k32.CloseHandle(snap)
+
         if exe_path and Path(exe_path).exists():
             icon = QFileIconProvider().icon(QFileInfo(exe_path))
             if not icon.isNull():
