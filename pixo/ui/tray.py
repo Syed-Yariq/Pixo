@@ -102,6 +102,16 @@ class NotchTrayController:
         act_slim.triggered.connect(window.toggle_slim_mode)
         menu.addAction(act_slim)
 
+        if hasattr(window, "toggle_dock"):
+            act_dock = QAction("Toggle Taskbar Dock", menu)
+            act_dock.triggered.connect(window.toggle_dock)
+            menu.addAction(act_dock)
+
+        if hasattr(window, "open_dock_customizer"):
+            act_dock_cfg = QAction("Customize Taskbar Dock...", menu)
+            act_dock_cfg.triggered.connect(window.open_dock_customizer)
+            menu.addAction(act_dock_cfg)
+
         act_mic = QAction("Toggle Mic Mute (Ctrl+Alt+M)", menu)
         act_mic.triggered.connect(window.toggle_mic_mute)
         menu.addAction(act_mic)

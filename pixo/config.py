@@ -23,7 +23,7 @@ STARTUP_VALUE_NAME = "Pixo"
 
 @dataclass
 class NotchConfig:
-    config_version: int = 7
+    config_version: int = 8
     theme: str = "black"  # black, obsidian, liquid_glass, acrylic_frost, pastel_aurora
     pet: str = "cat"  # cat, robot, ghost, axolotl, none
     monitor_index: int = 0
@@ -42,6 +42,22 @@ class NotchConfig:
     perf_show_cpu_temp: bool = True
     perf_show_gpu_temp: bool = True
     perf_show_clock: bool = False
+    dock_enabled: bool = True
+    dock_auto_hide_taskbar: bool = False
+    dock_position: str = "bottom"  # bottom, top, left, right
+    dock_icon_size: int = 28
+    dock_corner_radius: int = 22
+    dock_margin: int = 8
+    dock_opacity: int = 86
+    dock_hover_zoom: bool = True
+    dock_hide_fullscreen: bool = True
+    dock_show_start: bool = True
+    dock_show_apps: bool = True
+    dock_show_media: bool = True
+    dock_show_tray: bool = True
+    dock_show_clock: bool = True
+    dock_show_bell: bool = True
+    dock_pinned_apps: List[str] = field(default_factory=list)
     auto_collapse_ms: int = 110
     show_clock_in_pill: bool = True
     show_cpu_in_pill: bool = False
@@ -111,12 +127,14 @@ def load_config() -> NotchConfig:
             if saved_ver < 7:
                 defaults["auto_gaming_strip"] = True
                 defaults["config_version"] = 7
+            if saved_ver < 8:
+                defaults["config_version"] = 8
             # Filter out shelf files that no longer exist
             defaults["shelf_files"] = [
                 p for p in defaults.get("shelf_files", []) if os.path.exists(p)
             ]
             cfg = NotchConfig(**defaults)
-            if saved_ver < 7:
+            if saved_ver < 8:
                 save_config(cfg)
             return cfg
         except Exception:

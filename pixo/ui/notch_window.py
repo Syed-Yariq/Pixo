@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import atexit
 import ctypes
 import math
 import os
@@ -84,6 +85,8 @@ from pixo.services.system_stats import (
     set_power_profile,
 )
 from pixo.services.wifi_share import WifiShareServer
+from pixo.services.taskbar_service import WindowsTaskbarController
+from pixo.ui.dock_window import DockCustomizerDialog, DockWindow
 from pixo.ui.icons import draw_app_badge, draw_icon
 from pixo.ui.pixel_pets import PET_LABELS, PixelPetWidget
 from pixo.ui.themes import THEMES, build_stylesheet, get_theme
@@ -317,6 +320,10 @@ class NotchWindow(QWidget):
             get_files=lambda: list(self.cfg.shelf_files),
             on_file_uploaded=self._on_phone_upload,
         )
+        self._taskbar_ctrl = WindowsTaskbarController()
+        atexit.register(self._taskbar_ctrl.restore)
+        self._dock = DockWindow(self.cfg)
+        self._dock_customizer: Optional[DockCustomizerDialog] = None
 
         self._setup_window()
         self._build_ui()
@@ -327,6 +334,9 @@ class NotchWindow(QWidget):
         self._switch_tab(self.TAB_WIDGETS)
         self._stats.fullscreen_active = self._sys_mon.has_fullscreen_window(0)
         self._stats.game_fullscreen_active = self._sys_mon.is_foreground_fullscreen_game(0)
+        if self.cfg.dock_enabled and self.cfg.dock_auto_hide_taskbar:
+            self._taskbar_ctrl.set_autohide(True)
+        self._sync_dock_state()
         self._sync_click_through()
         self._set_mode(self._rest_mode(), animate=False)
 
@@ -1843,15 +1853,37 @@ class NotchWindow(QWidget):
         self._chk_viz.stateChanged.connect(self._on_toggles_changed)
         form.addWidget(self._chk_viz, 10, 0, 1, 2)
 
+        dock_hdr = QLabel("Floating Taskbar Dock")
+        dock_hdr.setObjectName("muted")
+        dock_hdr.setStyleSheet("font-size: 10px; font-weight: 700; padding-top: 2px;")
+        form.addWidget(dock_hdr, 11, 0, 1, 2)
+
+        dock_row = QHBoxLayout()
+        dock_row.setSpacing(6)
+        self._chk_dock_enabled = QCheckBox("Show Dock")
+        self._chk_dock_enabled.setChecked(self.cfg.dock_enabled)
+        self._chk_dock_enabled.stateChanged.connect(self._on_dock_toggles_changed)
+        self._chk_dock_tb = QCheckBox("Hide Win Taskbar")
+        self._chk_dock_tb.setChecked(self.cfg.dock_auto_hide_taskbar)
+        self._chk_dock_tb.stateChanged.connect(self._on_dock_toggles_changed)
+        btn_dock_cfg = QPushButton("Customize...")
+        btn_dock_cfg.setObjectName("accent")
+        btn_dock_cfg.clicked.connect(self.open_dock_customizer)
+        dock_row.addWidget(self._chk_dock_enabled)
+        dock_row.addWidget(self._chk_dock_tb)
+        dock_row.addStretch()
+        dock_row.addWidget(btn_dock_cfg)
+        form.addLayout(dock_row, 12, 0, 1, 2)
+
         self._chk_startup = QCheckBox("Launch Pixo when Windows starts")
         self._chk_startup.setChecked(self.cfg.launch_at_startup)
         self._chk_startup.toggled.connect(self._on_startup_toggled)
-        form.addWidget(self._chk_startup, 11, 0, 1, 2)
+        form.addWidget(self._chk_startup, 13, 0, 1, 2)
 
         self._lbl_own_ram = QLabel("Pixo RAM: -- MB (Task Manager: pythonw.exe)")
         self._lbl_own_ram.setObjectName("muted")
         self._lbl_own_ram.setStyleSheet("font-size: 10px; padding-top: 2px;")
-        form.addWidget(self._lbl_own_ram, 12, 0, 1, 2)
+        form.addWidget(self._lbl_own_ram, 14, 0, 1, 2)
 
         scroll.setWidget(inner)
         outer = QVBoxLayout(w)
@@ -1888,6 +1920,12 @@ class NotchWindow(QWidget):
         cb = QApplication.clipboard()
         if cb is not None:
             cb.dataChanged.connect(self._on_clipboard_changed)
+
+        self._dock.open_tab_requested.connect(self._open_from_dock)
+        self._dock.open_customizer_requested.connect(self.open_dock_customizer)
+        self._dock.media_play_pause_requested.connect(self._media_svc.play_pause)
+        self._dock.volume_step_requested.connect(self._step_master_volume)
+        self._dock.volume_mute_requested.connect(self._toggle_spk_mute)
 
     def _start_services(self) -> None:
         self._media_svc.start()
@@ -1957,6 +1995,10 @@ class NotchWindow(QWidget):
         self._wave_timer.stop()
         self._end_high_res_timer()
         save_config(self.cfg)
+        self._taskbar_ctrl.restore()
+        if self._dock_customizer is not None:
+            self._dock_customizer.close()
+        self._dock.shutdown()
         self._capture.stop_recording()
         self._stats_worker.stop()
         self._dev_test.shutdown()
@@ -2540,6 +2582,7 @@ class NotchWindow(QWidget):
             elif self._mode == self.MODE_COMPACT:
                 self._reposition(animate=True)
         self._refresh_pill()
+        self._dock.update_media(info, self._media_art_pix, self._media_accent)
 
     def _on_audio_levels(self, levels: list) -> None:
         if self._media.is_playing:
@@ -2567,6 +2610,7 @@ class NotchWindow(QWidget):
 
     def _on_fullscreen_changed(self, active: bool) -> None:
         self._stats.fullscreen_active = active
+        self._sync_dock_state()
         if self._mode in (self.MODE_EXPANDED, self.MODE_TOAST) or self._manual_slim:
             return
         want = self._rest_mode()
@@ -2575,6 +2619,7 @@ class NotchWindow(QWidget):
 
     def _on_game_fullscreen_changed(self, active: bool) -> None:
         self._stats.game_fullscreen_active = active
+        self._sync_dock_state()
         if active and self.cfg.game_click_through:
             self._hover_active = False
             self._expand_delay_timer.stop()
@@ -2666,6 +2711,7 @@ class NotchWindow(QWidget):
         if self._mode == self.MODE_SLIM and not self._animating:
             if abs(self._perf_overlay_width() - self.width()) > 6:
                 self._reposition(animate=False)
+        self._sync_dock_state()
 
     def _refresh_pill(self, now_str: Optional[str] = None) -> None:
         if self._drag_hover:
@@ -2819,6 +2865,7 @@ class NotchWindow(QWidget):
     def _refresh_notifications_ui(self) -> None:
         if len(self._nav_btns) > self.TAB_NOTIF:
             self._nav_btns[self.TAB_NOTIF].set_badge(self._notifs.unread_count > 0)
+        self._sync_dock_state()
 
         while self._notif_lay.count() > 1:
             it = self._notif_lay.takeAt(0)
@@ -3174,6 +3221,7 @@ class NotchWindow(QWidget):
     def _on_audio_changed(self, vol_pct: int, muted: bool) -> None:
         self._stats.volume_pct = vol_pct
         self._stats.speaker_muted = muted
+        self._sync_dock_state()
         if not self._cap_vol._dragging:
             self._cap_vol.set_value(vol_pct)
         self._m_vol_bar.set_value(vol_pct, muted)
@@ -3518,6 +3566,9 @@ class NotchWindow(QWidget):
                 draw_app_badge(self._media.app_display, self._media.app, size=22, border_color=badge_border)
             )
         self._update_tint_target()
+        self._dock.apply_theme(self.cfg.theme)
+        if self._dock_customizer is not None:
+            self._dock_customizer.apply_theme(self.cfg.theme)
         self.update()
 
     def _cycle_theme(self) -> None:
@@ -3549,6 +3600,7 @@ class NotchWindow(QWidget):
         self.cfg.top_offset = int(self._spn_offset.value())
         save_config(self.cfg)
         self._reposition(animate=True)
+        self._dock._sync_visibility_and_geometry()
 
     def _on_city_apply(self) -> None:
         self.cfg.weather_city = self._edt_city.text().strip()
@@ -3586,3 +3638,62 @@ class NotchWindow(QWidget):
         if ok:
             self.cfg.launch_at_startup = checked
             save_config(self.cfg)
+
+    def _sync_dock_state(self) -> None:
+        self._dock.update_system_state(
+            self._stats.volume_pct,
+            self._stats.speaker_muted,
+            self._notifs.unread_count,
+            self._stats.fullscreen_active,
+            self._stats.game_fullscreen_active,
+        )
+
+    def _open_from_dock(self, tab_index: int) -> None:
+        self._pinned = True
+        self._btn_pin.setText("Pinned")
+        self._btn_pin.setObjectName("accent")
+        self._apply_theme()
+        self._switch_tab(tab_index)
+        self._set_mode(self.MODE_EXPANDED)
+
+    def _step_master_volume(self, step_dir: int) -> None:
+        nxt = max(0, min(100, int(self._stats.volume_pct) + step_dir * 4))
+        self._on_media_vol_changed(nxt)
+        self._sync_dock_state()
+
+    def _apply_taskbar_autohide(self, on: bool) -> None:
+        self._taskbar_ctrl.set_autohide(bool(on and self.cfg.dock_enabled))
+
+    def _on_dock_toggles_changed(self) -> None:
+        self.cfg.dock_enabled = self._chk_dock_enabled.isChecked()
+        self.cfg.dock_auto_hide_taskbar = self._chk_dock_tb.isChecked()
+        save_config(self.cfg)
+        self._dock.set_enabled(self.cfg.dock_enabled)
+        self._apply_taskbar_autohide(self.cfg.dock_auto_hide_taskbar)
+
+    def toggle_dock(self) -> None:
+        self._chk_dock_enabled.setChecked(not self.cfg.dock_enabled)
+
+    def open_dock_customizer(self) -> None:
+        if self._dock_customizer is None:
+            self._dock_customizer = DockCustomizerDialog(
+                self.cfg,
+                self._dock,
+                on_taskbar_toggle=self._apply_taskbar_autohide,
+                parent=None,
+            )
+            self._dock_customizer.settings_changed.connect(self._sync_dock_checkboxes)
+        else:
+            self._dock_customizer.apply_theme(self.cfg.theme)
+        self._dock_customizer.show()
+        self._dock_customizer.raise_()
+        self._dock_customizer.activateWindow()
+
+    def _sync_dock_checkboxes(self) -> None:
+        for chk, val in (
+            (self._chk_dock_enabled, self.cfg.dock_enabled),
+            (self._chk_dock_tb, self.cfg.dock_auto_hide_taskbar),
+        ):
+            chk.blockSignals(True)
+            chk.setChecked(val)
+            chk.blockSignals(False)

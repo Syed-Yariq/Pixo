@@ -875,8 +875,8 @@ class _FpsSampler:
         # 2) AMD Driver FrameMetrics (real kernel-measured FPS without RTSS/admin)
         if self._adl is not None:
             adl_fps = self._adl.sample_fps()
-            if adl_fps is not None and adl_fps > 0.0:
-                return round(adl_fps, 1), round(1000.0 / max(1.0, adl_fps), 1)
+            if adl_fps is not None and 1.0 <= adl_fps <= 2000.0:
+                return round(adl_fps, 1), max(0.1, round(1000.0 / adl_fps, 1))
 
         # 3) DWM composition frame timing delta (windowed / borderless compose cadence)
         if self._dwmapi is not None:
