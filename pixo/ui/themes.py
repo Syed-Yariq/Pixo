@@ -137,7 +137,7 @@ def build_stylesheet(t: NotchTheme) -> str:
     return f"""
     QWidget {{
         color: {t.text_primary};
-        font-family: "Segoe UI Variable", "Segoe UI", sans-serif;
+        font-family: "Segoe UI", sans-serif;
         font-size: 12px;
         font-weight: 700;
         background: transparent;
@@ -151,7 +151,7 @@ def build_stylesheet(t: NotchTheme) -> str:
     }}
     QLabel#title {{
         font-size: 13px;
-        font-weight: 700;
+        font-weight: 800;
         color: {t.text_primary};
     }}
     QPushButton {{

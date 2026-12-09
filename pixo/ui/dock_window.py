@@ -69,8 +69,8 @@ def _draw_start_pixmap(color: str, size: int = 20) -> QPixmap:
     p = QPainter(pix)
     p.setRenderHint(QPainter.RenderHint.Antialiasing)
     p.setPen(Qt.PenStyle.NoPen)
-    gap = s * 0.085
-    pad = s * 0.14
+    gap = s * 0.075
+    pad = s * 0.06
     cell = (s - 2.0 * pad - gap) / 2.0
     grad = QLinearGradient(pad, pad, s - pad, s - pad)
     grad.setColorAt(0.0, QColor("#60CDFF"))
@@ -366,7 +366,7 @@ class DockWindow(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
         self.setAcceptDrops(True)
-        font = QFont("Segoe UI Variable", 9, QFont.Weight.Bold)
+        font = QFont("Segoe UI", 9, QFont.Weight.ExtraBold)
         font.setStyleStrategy(
             QFont.StyleStrategy.PreferAntialias | QFont.StyleStrategy.NoSubpixelAntialias
         )
@@ -499,8 +499,11 @@ class DockWindow(QWidget):
         self._sep_tray.set_orientation(vert, self._theme.is_light)
 
         icon_col = self._theme.text_primary
+        start_btn_sz = max(34, self.cfg.dock_icon_size + 8)
+        start_icon_sz = max(24, int(self.cfg.dock_icon_size * 0.88))
+        self._btn_start.setFixedSize(start_btn_sz, start_btn_sz)
         self._btn_start.set_visual(
-            _draw_start_pixmap(icon_col, 18), self._theme.accent, self._theme.is_light
+            _draw_start_pixmap(icon_col, start_icon_sz), self._theme.accent, self._theme.is_light
         )
         self._btn_net.set_visual(
             _draw_wifi_pixmap(self._net_ok, icon_col, 16), self._theme.accent, self._theme.is_light
@@ -519,7 +522,7 @@ class DockWindow(QWidget):
         )
         self._clock_btn.setStyleSheet(
             f"QPushButton {{ background: transparent; border: none; color: {self._theme.text_primary}; "
-            f"font-size: 10px; font-weight: 700; padding: 2px 6px; border-radius: 7px; }}"
+            f"font-family: 'Segoe UI', sans-serif; font-size: 10.5px; font-weight: 800; padding: 2px 6px; border-radius: 7px; }}"
             f"QPushButton:hover {{ background: {'rgba(15,23,42,0.08)' if self._theme.is_light else 'rgba(255,255,255,0.12)'}; }}"
         )
 
@@ -811,7 +814,8 @@ class DockWindow(QWidget):
         if key == self._bg_cache_key and self._bg_cache_pix is not None:
             return self._bg_cache_pix
 
-        scale = 2
+        scale = 4
+        out_dpr = 2
         img = QImage(w * scale, h * scale, QImage.Format.Format_ARGB32_Premultiplied)
         img.fill(Qt.GlobalColor.transparent)
         bp = QPainter(img)
@@ -844,12 +848,18 @@ class DockWindow(QWidget):
         bp.fillPath(path, QBrush(grad))
 
         b_col = QColor(15, 23, 42, 46) if self._theme.is_light else QColor(255, 255, 255, 58)
-        bp.setPen(QPen(b_col, 1.15))
+        bp.setPen(QPen(b_col, 1.25))
         bp.drawPath(path)
         bp.end()
 
-        pix = QPixmap.fromImage(img)
-        pix.setDevicePixelRatio(float(scale))
+        down = img.scaled(
+            w * out_dpr,
+            h * out_dpr,
+            Qt.AspectRatioMode.IgnoreAspectRatio,
+            Qt.TransformationMode.SmoothTransformation,
+        )
+        pix = QPixmap.fromImage(down)
+        pix.setDevicePixelRatio(float(out_dpr))
         self._bg_cache_key = key
         self._bg_cache_pix = pix
         return pix

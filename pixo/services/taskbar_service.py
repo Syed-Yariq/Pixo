@@ -630,7 +630,7 @@ def is_network_connected() -> bool:
 
 
 class WindowsTaskbarController:
-    """Safely hides native Windows taskbar (ABS_AUTOHIDE + SW_HIDE) and restores it on exit."""
+    """Safely hides native Windows taskbar (ABS_AUTOHIDE + empty HRGN + SW_HIDE) and restores on exit."""
 
     ABM_GETSTATE = 0x00000004
     ABM_SETSTATE = 0x0000000A
@@ -641,6 +641,9 @@ class WindowsTaskbarController:
     def __init__(self) -> None:
         self._shell32 = ctypes.windll.shell32
         self._user32 = ctypes.windll.user32
+        self._gdi32 = ctypes.windll.gdi32
+        self._user32.SetWindowRgn.argtypes = [wintypes.HWND, wintypes.HRGN, wintypes.BOOL]
+        self._gdi32.CreateRectRgn.restype = wintypes.HRGN
         self._saved_state: Optional[int] = None
         self._hidden_hwnds: List[int] = []
         self._applied: bool = False
@@ -688,6 +691,23 @@ class WindowsTaskbarController:
         abd.lParam = int(state)
         self._shell32.SHAppBarMessage(self.ABM_SETSTATE, byref(abd))
 
+    def _suppress_hwnd(self, thwnd: int) -> None:
+        # Empty 0x0 region prevents Explorer from painting or intercepting clicks even on edge hover
+        rgn = self._gdi32.CreateRectRgn(0, 0, 0, 0)
+        if rgn:
+            self._user32.SetWindowRgn(thwnd, rgn, True)
+        self._user32.ShowWindow(thwnd, self.SW_HIDE)
+
+    def enforce_hidden(self) -> None:
+        if not self._applied:
+            return
+        try:
+            for thwnd in self._hidden_hwnds or self._all_tray_hwnds():
+                if self._user32.IsWindow(thwnd) and self._user32.IsWindowVisible(thwnd):
+                    self._suppress_hwnd(thwnd)
+        except Exception:
+            pass
+
     def set_autohide(self, enable: bool) -> None:
         try:
             curr = self._get_state()
@@ -700,7 +720,7 @@ class WindowsTaskbarController:
                     self._set_state(curr | self.ABS_AUTOHIDE)
                 self._hidden_hwnds = self._all_tray_hwnds()
                 for thwnd in self._hidden_hwnds:
-                    self._user32.ShowWindow(thwnd, self.SW_HIDE)
+                    self._suppress_hwnd(thwnd)
                 self._applied = True
             else:
                 self.restore()
@@ -714,6 +734,7 @@ class WindowsTaskbarController:
             targets = self._hidden_hwnds or self._all_tray_hwnds()
             for thwnd in targets:
                 if self._user32.IsWindow(thwnd):
+                    self._user32.SetWindowRgn(thwnd, None, True)
                     self._user32.ShowWindow(thwnd, self.SW_SHOWNA)
             if self._saved_state is not None:
                 self._set_state(self._saved_state)

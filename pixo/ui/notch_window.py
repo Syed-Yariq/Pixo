@@ -418,7 +418,7 @@ class NotchWindow(QWidget):
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setAcceptDrops(True)
-        font = QFont("Segoe UI Variable", 9, QFont.Weight.Bold)
+        font = QFont("Segoe UI", 9, QFont.Weight.ExtraBold)
         font.setStyleStrategy(
             QFont.StyleStrategy.PreferAntialias | QFont.StyleStrategy.NoSubpixelAntialias
         )
@@ -606,7 +606,8 @@ class NotchWindow(QWidget):
         key = (w, h, round(radius, 2), self._theme.id, drag_hover)
         if key == self._pill_bg_key and self._pill_bg_pix is not None:
             return self._pill_bg_pix
-        scale = 2
+        scale = 4
+        out_dpr = 2
         img = QImage(w * scale, h * scale, QImage.Format.Format_ARGB32_Premultiplied)
         img.fill(Qt.GlobalColor.transparent)
         bp = QPainter(img)
@@ -623,12 +624,18 @@ class NotchWindow(QWidget):
             pen = QPen(QColor(self._theme.accent), 2.0)
         else:
             br, bg, bb, ba = self._theme.border_rgba
-            pen = QPen(QColor(br, bg, bb, ba), 1.15)
+            pen = QPen(QColor(br, bg, bb, ba), 1.25)
         bp.setPen(pen)
         bp.drawPath(path)
         bp.end()
-        pix = QPixmap.fromImage(img)
-        pix.setDevicePixelRatio(float(scale))
+        down = img.scaled(
+            w * out_dpr,
+            h * out_dpr,
+            Qt.AspectRatioMode.IgnoreAspectRatio,
+            Qt.TransformationMode.SmoothTransformation,
+        )
+        pix = QPixmap.fromImage(down)
+        pix.setDevicePixelRatio(float(out_dpr))
         self._pill_bg_key = key
         self._pill_bg_pix = pix
         return pix
@@ -814,7 +821,7 @@ class NotchWindow(QWidget):
 
         self._pill_title = QLabel("12:00")
         self._pill_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._pill_title.setStyleSheet("font-weight: 700; font-size: 11px;")
+        self._pill_title.setStyleSheet("font-family: 'Segoe UI', sans-serif; font-weight: 800; font-size: 11px;")
         c_lay.addWidget(self._pill_title, 1)
 
         self._pill_rec_lbl = QLabel("")
@@ -865,7 +872,7 @@ class NotchWindow(QWidget):
             self._slim_clock,
             self._slim_empty,
         ):
-            lbl.setStyleSheet("font-size: 10px; font-weight: 700;")
+            lbl.setStyleSheet("font-family: 'Segoe UI', sans-serif; font-size: 10px; font-weight: 800;")
         s_lay.addStretch(1)
         s_lay.addWidget(self._slim_cpu)
         s_lay.addWidget(self._slim_ram)
@@ -3725,6 +3732,8 @@ class NotchWindow(QWidget):
             save_config(self.cfg)
 
     def _sync_dock_state(self) -> None:
+        if self.cfg.dock_enabled and self.cfg.dock_auto_hide_taskbar and hasattr(self, "_taskbar_ctrl"):
+            self._taskbar_ctrl.enforce_hidden()
         self._dock.update_system_state(
             self._stats.volume_pct,
             self._stats.speaker_muted,
