@@ -1820,6 +1820,14 @@ class NotchWindow(QWidget):
         self._spn_offset.setValue(self.cfg.top_offset)
         self._spn_offset.valueChanged.connect(self._on_pos_changed)
         pos_row.addWidget(self._cmb_mon, 1)
+        self._cmb_notch_pos = QComboBox()
+        for label, key in (("Top", "top"), ("Bottom", "bottom"), ("Left", "left"), ("Right", "right")):
+            self._cmb_notch_pos.addItem(label, key)
+        np_idx = self._cmb_notch_pos.findData(getattr(self.cfg, "notch_position", "top"))
+        if np_idx >= 0:
+            self._cmb_notch_pos.setCurrentIndex(np_idx)
+        self._cmb_notch_pos.currentIndexChanged.connect(self._on_pos_changed)
+        pos_row.addWidget(self._cmb_notch_pos)
         pos_row.addWidget(self._spn_offset)
         form.addLayout(pos_row, 2, 1)
 
@@ -2127,11 +2135,18 @@ class NotchWindow(QWidget):
         screens = QGuiApplication.screens()
         idx = self.cfg.monitor_index if 0 <= self.cfg.monitor_index < len(screens) else 0
         geo = screens[idx].geometry()
+        np = getattr(self.cfg, "notch_position", "top")
+        off = self.cfg.top_offset
 
         if mode == self.MODE_HIDDEN:
-            w, h = 104, 6
-            x = geo.x() + (geo.width() - w) // 2
-            y = geo.y() + 1
+            if np in ("left", "right"):
+                w, h = 6, 104
+                x = (geo.x() + 1) if np == "left" else (geo.x() + geo.width() - w - 1)
+                y = geo.y() + (geo.height() - h) // 2
+            else:
+                w, h = 104, 6
+                x = geo.x() + (geo.width() - w) // 2
+                y = (geo.y() + 1) if np == "top" else (geo.y() + geo.height() - h - 1)
             return QRect(x, y, w, h)
         elif mode == self.MODE_TOAST:
             w, h = 310, 54
@@ -2161,8 +2176,18 @@ class NotchWindow(QWidget):
             if self._drag_hover:
                 w = max(w, 230)
 
-        x = geo.x() + (geo.width() - w) // 2
-        y = geo.y() + self.cfg.top_offset
+        if np == "bottom":
+            x = geo.x() + (geo.width() - w) // 2
+            y = geo.y() + geo.height() - h - off
+        elif np == "left":
+            x = geo.x() + off
+            y = geo.y() + (geo.height() - h) // 2
+        elif np == "right":
+            x = geo.x() + geo.width() - w - off
+            y = geo.y() + (geo.height() - h) // 2
+        else:
+            x = geo.x() + (geo.width() - w) // 2
+            y = geo.y() + off
         return QRect(x, y, w, h)
 
     @staticmethod
@@ -2378,8 +2403,18 @@ class NotchWindow(QWidget):
         idx = self.cfg.monitor_index if 0 <= self.cfg.monitor_index < len(screens) else 0
         geo = screens[idx].geometry()
         cx = geo.x() + geo.width() // 2
+        cy = geo.y() + geo.height() // 2
         pos = QCursor.pos()
-        if geo.top() <= pos.y() <= geo.top() + 8 and abs(pos.x() - cx) <= 84:
+        np = getattr(self.cfg, "notch_position", "top")
+        if np == "bottom":
+            hit = geo.bottom() - 8 <= pos.y() <= geo.bottom() and abs(pos.x() - cx) <= 84
+        elif np == "left":
+            hit = geo.left() <= pos.x() <= geo.left() + 8 and abs(pos.y() - cy) <= 84
+        elif np == "right":
+            hit = geo.right() - 8 <= pos.x() <= geo.right() and abs(pos.y() - cy) <= 84
+        else:
+            hit = geo.top() <= pos.y() <= geo.top() + 8 and abs(pos.x() - cx) <= 84
+        if hit:
             self._hover_active = True
             self._set_mode(self.MODE_EXPANDED)
 
@@ -3646,6 +3681,7 @@ class NotchWindow(QWidget):
 
     def _on_pos_changed(self) -> None:
         self.cfg.monitor_index = int(self._cmb_mon.currentData() or 0)
+        self.cfg.notch_position = self._cmb_notch_pos.currentData() or "top"
         self.cfg.top_offset = int(self._spn_offset.value())
         save_config(self.cfg)
         self._reposition(animate=True)

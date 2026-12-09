@@ -74,6 +74,22 @@ THEMES: Dict[str, NotchTheme] = {
         success="#2DD4BF",
         warning="#FCD34D",
     ),
+    "clear_dark_glass": NotchTheme(
+        id="clear_dark_glass",
+        name="Clear Dark Glass",
+        bg_rgba=(14, 15, 20, 134),
+        bg_secondary_rgba=(8, 9, 13, 148),
+        card_bg="rgba(255, 255, 255, 0.065)",
+        card_hover="rgba(255, 255, 255, 0.125)",
+        border_rgba=(255, 255, 255, 58),
+        text_primary="#F8FAFC",
+        text_secondary="#CBD5E1",
+        accent="#E2E8F0",
+        accent_soft="rgba(255, 255, 255, 0.16)",
+        danger="#FB7185",
+        success="#34D399",
+        warning="#FBBF24",
+    ),
     "acrylic_frost": NotchTheme(
         id="acrylic_frost",
         name="Acrylic Frost",
@@ -117,6 +133,7 @@ def get_theme(theme_id: str) -> NotchTheme:
 def build_stylesheet(t: NotchTheme) -> str:
     scroll_thumb = "rgba(15,23,42,0.22)" if t.is_light else "rgba(255,255,255,0.18)"
     input_bg = "rgba(15,23,42,0.05)" if t.is_light else "rgba(255,255,255,0.06)"
+    accent_fg = "#0B0E14" if t.id == "clear_dark_glass" else "#FFFFFF"
     return f"""
     QWidget {{
         color: {t.text_primary};
@@ -150,7 +167,7 @@ def build_stylesheet(t: NotchTheme) -> str:
     }}
     QPushButton#accent {{
         background: {t.accent};
-        color: #FFFFFF;
+        color: {accent_fg};
         border: none;
     }}
     QPushButton#accent:hover {{

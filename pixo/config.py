@@ -27,6 +27,7 @@ class NotchConfig:
     theme: str = "black"  # black, obsidian, liquid_glass, acrylic_frost, pastel_aurora
     pet: str = "cat"  # cat, robot, ghost, axolotl, none
     monitor_index: int = 0
+    notch_position: str = "top"  # top, bottom, left, right
     top_offset: int = 4
     compact_width: int = 148
     compact_height: int = 32
