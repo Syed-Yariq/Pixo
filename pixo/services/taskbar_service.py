@@ -630,20 +630,44 @@ def is_network_connected() -> bool:
 
 
 class WindowsTaskbarController:
-    """Safely toggles native Windows taskbar auto-hide (ABS_AUTOHIDE) and restores it on exit."""
+    """Safely hides native Windows taskbar (ABS_AUTOHIDE + SW_HIDE) and restores it on exit."""
 
     ABM_GETSTATE = 0x00000004
     ABM_SETSTATE = 0x0000000A
     ABS_AUTOHIDE = 0x00000001
+    SW_HIDE = 0
+    SW_SHOWNA = 8
 
     def __init__(self) -> None:
         self._shell32 = ctypes.windll.shell32
         self._user32 = ctypes.windll.user32
         self._saved_state: Optional[int] = None
+        self._hidden_hwnds: List[int] = []
         self._applied: bool = False
 
     def _tray_hwnd(self) -> int:
         return int(self._user32.FindWindowW("Shell_TrayWnd", None) or 0)
+
+    def _all_tray_hwnds(self) -> List[int]:
+        hwnds: List[int] = []
+        primary = self._tray_hwnd()
+        if primary:
+            hwnds.append(primary)
+        WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+        cls_buf = ctypes.create_unicode_buffer(64)
+
+        @WNDENUMPROC
+        def _cb(hwnd, _lp):
+            self._user32.GetClassNameW(hwnd, cls_buf, 64)
+            if cls_buf.value == "Shell_SecondaryTrayWnd" and int(hwnd) not in hwnds:
+                hwnds.append(int(hwnd))
+            return True
+
+        try:
+            self._user32.EnumWindows(_cb, 0)
+        except Exception:
+            pass
+        return hwnds
 
     def _get_state(self) -> Optional[int]:
         hwnd = self._tray_hwnd()
@@ -674,6 +698,9 @@ class WindowsTaskbarController:
                     self._saved_state = curr
                 if not (curr & self.ABS_AUTOHIDE):
                     self._set_state(curr | self.ABS_AUTOHIDE)
+                self._hidden_hwnds = self._all_tray_hwnds()
+                for thwnd in self._hidden_hwnds:
+                    self._user32.ShowWindow(thwnd, self.SW_HIDE)
                 self._applied = True
             else:
                 self.restore()
@@ -681,10 +708,16 @@ class WindowsTaskbarController:
             pass
 
     def restore(self) -> None:
-        if not self._applied or self._saved_state is None:
+        if not self._applied:
             return
         try:
-            self._set_state(self._saved_state)
+            targets = self._hidden_hwnds or self._all_tray_hwnds()
+            for thwnd in targets:
+                if self._user32.IsWindow(thwnd):
+                    self._user32.ShowWindow(thwnd, self.SW_SHOWNA)
+            if self._saved_state is not None:
+                self._set_state(self._saved_state)
         except Exception:
             pass
+        self._hidden_hwnds = []
         self._applied = False

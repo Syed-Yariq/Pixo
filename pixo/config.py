@@ -23,7 +23,7 @@ STARTUP_VALUE_NAME = "Pixo"
 
 @dataclass
 class NotchConfig:
-    config_version: int = 8
+    config_version: int = 9
     theme: str = "black"  # black, obsidian, liquid_glass, acrylic_frost, pastel_aurora
     pet: str = "cat"  # cat, robot, ghost, axolotl, none
     monitor_index: int = 0
@@ -43,11 +43,12 @@ class NotchConfig:
     perf_show_gpu_temp: bool = True
     perf_show_clock: bool = False
     dock_enabled: bool = True
-    dock_auto_hide_taskbar: bool = False
+    dock_auto_hide_taskbar: bool = True
     dock_position: str = "bottom"  # bottom, top, left, right
     dock_icon_size: int = 28
     dock_corner_radius: int = 22
     dock_margin: int = 8
+    dock_spacing: int = 8
     dock_opacity: int = 86
     dock_hover_zoom: bool = True
     dock_hide_fullscreen: bool = True
@@ -129,12 +130,15 @@ def load_config() -> NotchConfig:
                 defaults["config_version"] = 7
             if saved_ver < 8:
                 defaults["config_version"] = 8
+            if saved_ver < 9:
+                defaults["dock_auto_hide_taskbar"] = True
+                defaults["config_version"] = 9
             # Filter out shelf files that no longer exist
             defaults["shelf_files"] = [
                 p for p in defaults.get("shelf_files", []) if os.path.exists(p)
             ]
             cfg = NotchConfig(**defaults)
-            if saved_ver < 8:
+            if saved_ver < 9:
                 save_config(cfg)
             return cfg
         except Exception:

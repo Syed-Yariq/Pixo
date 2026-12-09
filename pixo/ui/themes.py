@@ -130,7 +130,7 @@ def build_stylesheet(t: NotchTheme) -> str:
     }}
     QLabel#muted {{
         color: {t.text_secondary};
-        font-weight: 600;
+        font-weight: 700;
     }}
     QLabel#title {{
         font-size: 13px;
@@ -163,7 +163,7 @@ def build_stylesheet(t: NotchTheme) -> str:
         padding: 4px 9px;
         color: {t.text_secondary};
         font-size: 11px;
-        font-weight: 600;
+        font-weight: 700;
     }}
     QPushButton#tabBtn:hover {{
         background: {t.card_bg};
@@ -208,7 +208,7 @@ def build_stylesheet(t: NotchTheme) -> str:
         border: 1px solid rgba(148, 163, 184, 0.25);
         border-radius: 9px;
         padding: 4px 8px;
-        font-weight: 600;
+        font-weight: 700;
     }}
     QComboBox QAbstractItemView {{
         background: #181B24;

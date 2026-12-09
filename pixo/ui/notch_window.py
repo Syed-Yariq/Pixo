@@ -304,6 +304,8 @@ class NotchWindow(QWidget):
         self._anim_r_cur = 15.0
         self._anim_from_snap: Optional[QPixmap] = None
         self._anim_to_snap: Optional[QPixmap] = None
+        self._pill_bg_key: Optional[tuple] = None
+        self._pill_bg_pix: Optional[QPixmap] = None
 
         # Services
         self._sys_mon = SystemMonitor()
@@ -417,7 +419,10 @@ class NotchWindow(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setAcceptDrops(True)
         font = QFont("Segoe UI Variable", 9, QFont.Weight.Bold)
-        font.setStyleStrategy(QFont.StyleStrategy.PreferAntialias)
+        font.setStyleStrategy(
+            QFont.StyleStrategy.PreferAntialias | QFont.StyleStrategy.NoSubpixelAntialias
+        )
+        font.setHintingPreference(QFont.HintingPreference.PreferNoHinting)
         self.setFont(font)
         if app := QApplication.instance():
             app.setFont(font)
@@ -597,9 +602,42 @@ class NotchWindow(QWidget):
         self._tint_anim.setEndValue(want)
         self._tint_anim.start()
 
+    def _get_notch_pill_bg(self, w: int, h: int, radius: float, drag_hover: bool) -> QPixmap:
+        key = (w, h, round(radius, 2), self._theme.id, drag_hover)
+        if key == self._pill_bg_key and self._pill_bg_pix is not None:
+            return self._pill_bg_pix
+        scale = 2
+        img = QImage(w * scale, h * scale, QImage.Format.Format_ARGB32_Premultiplied)
+        img.fill(Qt.GlobalColor.transparent)
+        bp = QPainter(img)
+        bp.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        bp.scale(float(scale), float(scale))
+        rect = QRectF(2.0, 2.0, max(4.0, w - 4.0), max(4.0, h - 4.0))
+        path = QPainterPath()
+        path.addRoundedRect(rect.x(), rect.y(), rect.width(), rect.height(), radius, radius)
+        grad = QLinearGradient(0, rect.top(), 0, rect.bottom())
+        grad.setColorAt(0.0, QColor(*self._theme.bg_rgba))
+        grad.setColorAt(1.0, QColor(*self._theme.bg_secondary_rgba))
+        bp.fillPath(path, QBrush(grad))
+        if drag_hover:
+            pen = QPen(QColor(self._theme.accent), 2.0)
+        else:
+            br, bg, bb, ba = self._theme.border_rgba
+            pen = QPen(QColor(br, bg, bb, ba), 1.15)
+        bp.setPen(pen)
+        bp.drawPath(path)
+        bp.end()
+        pix = QPixmap.fromImage(img)
+        pix.setDevicePixelRatio(float(scale))
+        self._pill_bg_key = key
+        self._pill_bg_pix = pix
+        return pix
+
     def paintEvent(self, event) -> None:
         p = QPainter(self)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+        p.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
 
         if self._animating:
             local = self._anim_global_cur.translated(-self.x(), -self.y())
@@ -618,6 +656,20 @@ class NotchWindow(QWidget):
             rect = QRectF(self.rect().adjusted(2, 2, -2, -2))
             radius = self._pill_radius(self._mode, rect.height())
 
+        t = self._bg_tint_strength
+        glass_tint = t > 0.01 and self._is_glass_theme()
+
+        # Steady-state non-wave pills use 2x supersampled MSAA background for zero corner pixelation
+        if not self._animating and not glass_tint and not (self._media_art_pix is not None and self._mode == self.MODE_EXPANDED and self._current_tab == self.TAB_MEDIA and t > 0.01):
+            p.drawPixmap(0, 0, self._get_notch_pill_bg(max(1, self.width()), max(1, self.height()), radius, self._drag_hover))
+            if self._mode == self.MODE_TOAST and self._toast_progress > 0.01:
+                pw = max(0.0, (rect.width() - 36.0) * self._toast_progress)
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(QColor(self._theme.accent))
+                p.drawRoundedRect(QRectF(rect.x() + 18.0, rect.bottom() - 4.0, pw, 2.2), 1.1, 1.1)
+            p.end()
+            return
+
         path = QPainterPath()
         path.addRoundedRect(
             rect.x(),
@@ -627,9 +679,6 @@ class NotchWindow(QWidget):
             radius,
             radius,
         )
-
-        t = self._bg_tint_strength
-        glass_tint = t > 0.01 and self._is_glass_theme()
 
         grad = QLinearGradient(0, rect.top(), 0, rect.bottom())
         if glass_tint:
@@ -648,10 +697,10 @@ class NotchWindow(QWidget):
             pen = QPen(QColor(self._theme.accent), 2.0)
         elif glass_tint:
             rim_col = self._blend_rgba(self._theme.border_rgba, self._glass_wave_color(), 0.48 * t)
-            pen = QPen(rim_col, 1.0)
+            pen = QPen(rim_col, 1.15)
         else:
             br, bg, bb, ba = self._theme.border_rgba
-            pen = QPen(QColor(br, bg, bb, ba), 1.0)
+            pen = QPen(QColor(br, bg, bb, ba), 1.15)
         p.setPen(pen)
         p.drawPath(path)
 
@@ -816,7 +865,7 @@ class NotchWindow(QWidget):
             self._slim_clock,
             self._slim_empty,
         ):
-            lbl.setStyleSheet("font-size: 9px; font-weight: 700;")
+            lbl.setStyleSheet("font-size: 10px; font-weight: 700;")
         s_lay.addStretch(1)
         s_lay.addWidget(self._slim_cpu)
         s_lay.addWidget(self._slim_ram)
@@ -2090,7 +2139,7 @@ class NotchWindow(QWidget):
             w = self.cfg.expanded_width
             h = 166 if self._current_tab == self.TAB_MEDIA else self.cfg.expanded_height
         elif mode == self.MODE_SLIM:
-            w, h = self._perf_overlay_width(), 23
+            w, h = self._perf_overlay_width(), 24
         else:
             if self._vol_hud_active:
                 w = 216

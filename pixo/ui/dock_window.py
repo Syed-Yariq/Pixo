@@ -14,7 +14,9 @@ from PyQt6.QtGui import (
     QCursor,
     QDragEnterEvent,
     QDropEvent,
+    QFont,
     QGuiApplication,
+    QImage,
     QLinearGradient,
     QPainter,
     QPainterPath,
@@ -59,23 +61,28 @@ from pixo.ui.widgets import rounded_pixmap
 
 
 def _draw_start_pixmap(color: str, size: int = 20) -> QPixmap:
-    scale = 2
+    """Crisp Windows 11 4-pane logo rendered at 4x HiDPI."""
+    scale = 4
     s = size * scale
     pix = QPixmap(s, s)
     pix.fill(Qt.GlobalColor.transparent)
     p = QPainter(pix)
     p.setRenderHint(QPainter.RenderHint.Antialiasing)
     p.setPen(Qt.PenStyle.NoPen)
-    p.setBrush(QColor(color))
-    gap = s * 0.08
-    pad = s * 0.16
-    cell = (s - 2 * pad - gap) / 2.0
+    gap = s * 0.085
+    pad = s * 0.14
+    cell = (s - 2.0 * pad - gap) / 2.0
+    grad = QLinearGradient(pad, pad, s - pad, s - pad)
+    grad.setColorAt(0.0, QColor("#60CDFF"))
+    grad.setColorAt(0.55, QColor("#2899F5"))
+    grad.setColorAt(1.0, QColor("#0078D4"))
+    p.setBrush(QBrush(grad))
     for row in range(2):
         for col in range(2):
             p.drawRoundedRect(
                 QRectF(pad + col * (cell + gap), pad + row * (cell + gap), cell, cell),
-                2.2 * scale,
-                2.2 * scale,
+                1.2 * scale,
+                1.2 * scale,
             )
     p.end()
     pix.setDevicePixelRatio(float(scale))
@@ -143,7 +150,7 @@ class _DockAppButton(QWidget):
         self._accent = accent
         self._light = light
         self._vertical = vertical
-        box = icon_px + 10
+        box = icon_px + 12
         self.setFixedSize(box, box)
         tip = item.title if (item.is_running and item.title and item.title != item.name) else item.name
         if len(item.hwnds) > 1:
@@ -323,6 +330,8 @@ class DockWindow(QWidget):
         self._fullscreen_blocked = False
         self._app_btns: List[_DockAppButton] = []
         self._last_apps_sig: Tuple[Tuple[str, str, bool], ...] = ()
+        self._bg_cache_key: Optional[tuple] = None
+        self._bg_cache_pix: Optional[QPixmap] = None
 
         if not self.cfg.dock_pinned_apps:
             self.cfg.dock_pinned_apps = discover_windows_pinned_apps()
@@ -357,10 +366,17 @@ class DockWindow(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
         self.setAcceptDrops(True)
+        font = QFont("Segoe UI Variable", 9, QFont.Weight.Bold)
+        font.setStyleStrategy(
+            QFont.StyleStrategy.PreferAntialias | QFont.StyleStrategy.NoSubpixelAntialias
+        )
+        font.setHintingPreference(QFont.HintingPreference.PreferNoHinting)
+        self.setFont(font)
 
     def showEvent(self, event) -> None:
         super().showEvent(event)
         self._apply_noactivate()
+        QTimer.singleShot(0, self._reposition)
 
     def _apply_noactivate(self) -> None:
         if os.name != "nt":
@@ -378,10 +394,10 @@ class DockWindow(QWidget):
 
     def _build_ui(self) -> None:
         self._root = QBoxLayout(QBoxLayout.Direction.LeftToRight, self)
-        self._root.setContentsMargins(10, 5, 10, 5)
-        self._root.setSpacing(6)
+        self._root.setContentsMargins(16, 7, 16, 7)
+        self._root.setSpacing(10)
 
-        self._btn_start = _DockIconButton(32)
+        self._btn_start = _DockIconButton(34)
         self._btn_start.setToolTip("Start")
         self._btn_start.clicked.connect(trigger_start_menu)
         self._btn_start.right_clicked.connect(self._show_dock_menu)
@@ -390,7 +406,7 @@ class DockWindow(QWidget):
         self._apps_host = QWidget()
         self._apps_lay = QBoxLayout(QBoxLayout.Direction.LeftToRight, self._apps_host)
         self._apps_lay.setContentsMargins(0, 0, 0, 0)
-        self._apps_lay.setSpacing(3)
+        self._apps_lay.setSpacing(self.cfg.dock_spacing)
         self._root.addWidget(self._apps_host)
 
         self._sep_media = _DockSeparator()
@@ -399,17 +415,17 @@ class DockWindow(QWidget):
         self._media_box = QWidget()
         self._media_lay = QBoxLayout(QBoxLayout.Direction.LeftToRight, self._media_box)
         self._media_lay.setContentsMargins(0, 0, 0, 0)
-        self._media_lay.setSpacing(4)
+        self._media_lay.setSpacing(7)
 
         self._m_art_lbl = QLabel("♪")
         self._m_art_lbl.setFixedSize(26, 26)
         self._m_art_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._m_art_lbl.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._m_art_lbl.setStyleSheet("background: rgba(255,255,255,0.10); border-radius: 7px; font-size: 12px;")
+        self._m_art_lbl.setStyleSheet("background: rgba(255,255,255,0.10); border-radius: 7px; font-size: 12px; font-weight: 700;")
         self._m_art_lbl.mousePressEvent = lambda e: self.open_tab_requested.emit(0)
         self._media_lay.addWidget(self._m_art_lbl)
 
-        self._m_play_btn = _DockIconButton(26)
+        self._m_play_btn = _DockIconButton(28)
         self._m_play_btn.setToolTip("Play / Pause")
         self._m_play_btn.clicked.connect(self.media_play_pause_requested.emit)
         self._media_lay.addWidget(self._m_play_btn)
@@ -421,14 +437,14 @@ class DockWindow(QWidget):
         self._tray_box = QWidget()
         self._tray_lay = QBoxLayout(QBoxLayout.Direction.LeftToRight, self._tray_box)
         self._tray_lay.setContentsMargins(0, 0, 0, 0)
-        self._tray_lay.setSpacing(2)
+        self._tray_lay.setSpacing(5)
 
-        self._btn_net = _DockIconButton(26)
+        self._btn_net = _DockIconButton(28)
         self._btn_net.setToolTip("Network Status")
         self._btn_net.clicked.connect(lambda: self.open_tab_requested.emit(4))
         self._tray_lay.addWidget(self._btn_net)
 
-        self._btn_vol = _DockIconButton(26)
+        self._btn_vol = _DockIconButton(28)
         self._btn_vol.setToolTip("Volume (Scroll to adjust, Right-click to mute)")
         self._btn_vol.clicked.connect(lambda: self.open_tab_requested.emit(9))
         self._btn_vol.right_clicked.connect(lambda _p: self.volume_mute_requested.emit())
@@ -442,7 +458,7 @@ class DockWindow(QWidget):
         self._clock_btn.setToolTip("Open Calendar & Widgets")
         self._root.addWidget(self._clock_btn)
 
-        self._btn_bell = _DockIconButton(26)
+        self._btn_bell = _DockIconButton(28)
         self._btn_bell.setToolTip("Notifications")
         self._btn_bell.clicked.connect(lambda: self.open_tab_requested.emit(1))
         self._root.addWidget(self._btn_bell)
@@ -461,9 +477,10 @@ class DockWindow(QWidget):
             lay.setDirection(dir_)
 
         if vert:
-            self._root.setContentsMargins(5, 10, 5, 10)
+            self._root.setContentsMargins(7, 16, 7, 16)
         else:
-            self._root.setContentsMargins(10, 5, 10, 5)
+            self._root.setContentsMargins(16, 7, 16, 7)
+        self._apps_lay.setSpacing(self.cfg.dock_spacing)
 
         self._btn_start.setVisible(self.cfg.dock_show_start)
         self._apps_host.setVisible(self.cfg.dock_show_apps)
@@ -502,7 +519,7 @@ class DockWindow(QWidget):
         )
         self._clock_btn.setStyleSheet(
             f"QPushButton {{ background: transparent; border: none; color: {self._theme.text_primary}; "
-            f"font-size: 9.5px; font-weight: 700; padding: 1px 4px; border-radius: 7px; }}"
+            f"font-size: 10px; font-weight: 700; padding: 2px 6px; border-radius: 7px; }}"
             f"QPushButton:hover {{ background: {'rgba(15,23,42,0.08)' if self._theme.is_light else 'rgba(255,255,255,0.12)'}; }}"
         )
 
@@ -639,6 +656,7 @@ class DockWindow(QWidget):
                 self._apps_lay.addWidget(btn)
                 self._app_btns.append(btn)
             self._sync_visibility_and_geometry()
+            QTimer.singleShot(0, self._reposition)
         else:
             for btn, it in zip(self._app_btns, items):
                 if (
@@ -668,10 +686,11 @@ class DockWindow(QWidget):
             self._apply_noactivate()
 
     def _reposition(self) -> None:
+        self._root.invalidate()
         self._root.activate()
-        hint = self.sizeHint()
+        hint = self._root.totalSizeHint()
         w = max(80, hint.width())
-        h = max(36, hint.height())
+        h = max(40, hint.height())
         screens = QGuiApplication.screens()
         idx = self.cfg.monitor_index if 0 <= self.cfg.monitor_index < len(screens) else 0
         geo = screens[idx].geometry()
@@ -690,7 +709,8 @@ class DockWindow(QWidget):
         else:
             x = geo.x() + (geo.width() - w) // 2
             y = geo.y() + geo.height() - h - m
-        self.setGeometry(x, y, w, h)
+        self.setFixedSize(w, h)
+        self.move(x, y)
 
     def _show_app_menu(self, item: DockAppItem, pos: QPoint) -> None:
         menu = QMenu(self)
@@ -780,12 +800,26 @@ class DockWindow(QWidget):
         if path:
             self._pin_app_path(path)
 
-    def paintEvent(self, event) -> None:
-        p = QPainter(self)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        rect = QRectF(self.rect().adjusted(2, 2, -2, -2))
-        rad = min(float(self.cfg.dock_corner_radius), rect.height() / 2.0, rect.width() / 2.0)
+    def _get_pill_bg(self, w: int, h: int) -> QPixmap:
+        tint_active = (
+            self._theme.id in ("liquid_glass", "acrylic_frost")
+            and self._media.active
+            and self._media.is_playing
+        )
+        ac_rgb = self._media_accent.rgb() if tint_active else 0
+        key = (w, h, self.cfg.dock_corner_radius, self._theme.id, self.cfg.dock_opacity, ac_rgb)
+        if key == self._bg_cache_key and self._bg_cache_pix is not None:
+            return self._bg_cache_pix
 
+        scale = 2
+        img = QImage(w * scale, h * scale, QImage.Format.Format_ARGB32_Premultiplied)
+        img.fill(Qt.GlobalColor.transparent)
+        bp = QPainter(img)
+        bp.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        bp.scale(float(scale), float(scale))
+
+        rect = QRectF(2.0, 2.0, max(4.0, w - 4.0), max(4.0, h - 4.0))
+        rad = min(float(self.cfg.dock_corner_radius), rect.height() / 2.0, rect.width() / 2.0)
         path = QPainterPath()
         path.addRoundedRect(rect, rad, rad)
 
@@ -795,7 +829,7 @@ class DockWindow(QWidget):
         c_top = QColor(base[0], base[1], base[2], int(max(65, base[3]) * alpha_scale))
         c_bot = QColor(bot[0], bot[1], bot[2], int(max(75, bot[3]) * alpha_scale))
 
-        if self._theme.id in ("liquid_glass", "acrylic_frost") and self._media.active and self._media.is_playing:
+        if tint_active:
             ac = self._media_accent
             c_bot = QColor(
                 int(c_bot.red() * 0.78 + ac.red() * 0.22),
@@ -807,16 +841,25 @@ class DockWindow(QWidget):
         grad = QLinearGradient(0, rect.top(), 0, rect.bottom())
         grad.setColorAt(0.0, c_top)
         grad.setColorAt(1.0, c_bot)
-        p.fillPath(path, QBrush(grad))
+        bp.fillPath(path, QBrush(grad))
 
-        # Crisp translucent pill rim
-        b_col = (
-            QColor(15, 23, 42, 46)
-            if self._theme.is_light
-            else QColor(255, 255, 255, 58)
-        )
-        p.setPen(QPen(b_col, 1.0))
-        p.drawPath(path)
+        b_col = QColor(15, 23, 42, 46) if self._theme.is_light else QColor(255, 255, 255, 58)
+        bp.setPen(QPen(b_col, 1.15))
+        bp.drawPath(path)
+        bp.end()
+
+        pix = QPixmap.fromImage(img)
+        pix.setDevicePixelRatio(float(scale))
+        self._bg_cache_key = key
+        self._bg_cache_pix = pix
+        return pix
+
+    def paintEvent(self, event) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+        p.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+        p.drawPixmap(0, 0, self._get_pill_bg(max(1, self.width()), max(1, self.height())))
         p.end()
 
     def shutdown(self) -> None:
@@ -865,7 +908,7 @@ class DockCustomizerDialog(QDialog):
         self._chk_enabled.stateChanged.connect(self._on_changed)
         grid.addWidget(self._chk_enabled, 0, 0, 1, 2)
 
-        self._chk_autohide_tb = QCheckBox("Auto-hide native Windows taskbar")
+        self._chk_autohide_tb = QCheckBox("Replace Windows taskbar (hide native taskbar)")
         self._chk_autohide_tb.setChecked(self.cfg.dock_auto_hide_taskbar)
         self._chk_autohide_tb.stateChanged.connect(self._on_tb_toggled)
         grid.addWidget(self._chk_autohide_tb, 1, 0, 1, 2)
@@ -908,7 +951,8 @@ class DockCustomizerDialog(QDialog):
         self._sl_icon, _ = _add_slider(5, "Icon Size", 20, 40, self.cfg.dock_icon_size, "px")
         self._sl_rad, _ = _add_slider(6, "Roundness", 0, 28, self.cfg.dock_corner_radius, "px")
         self._sl_margin, _ = _add_slider(7, "Edge Offset", 2, 32, self.cfg.dock_margin, "px")
-        self._sl_opacity, _ = _add_slider(8, "Opacity", 35, 100, self.cfg.dock_opacity, "%")
+        self._sl_spacing, _ = _add_slider(8, "Icon Spacing", 2, 16, self.cfg.dock_spacing, "px")
+        self._sl_opacity, _ = _add_slider(9, "Opacity", 35, 100, self.cfg.dock_opacity, "%")
 
         lay.addLayout(grid)
 
@@ -971,6 +1015,7 @@ class DockCustomizerDialog(QDialog):
         self.cfg.dock_icon_size = int(self._sl_icon.value())
         self.cfg.dock_corner_radius = int(self._sl_rad.value())
         self.cfg.dock_margin = int(self._sl_margin.value())
+        self.cfg.dock_spacing = int(self._sl_spacing.value())
         self.cfg.dock_opacity = int(self._sl_opacity.value())
         self.cfg.dock_show_start = self._chk_start.isChecked()
         self.cfg.dock_show_apps = self._chk_apps.isChecked()
