@@ -582,3 +582,90 @@ def rounded_pixmap(pix, size: int, radius: int = 10):
     p.drawPixmap(0, 0, cropped)
     p.end()
     return out
+
+
+class CircularArtProgress(QWidget):
+    """Circular album art thumbnail surrounded by a crisp white song progress ring."""
+
+    def __init__(self, size: int = 24, parent=None) -> None:
+        super().__init__(parent)
+        self._size = size
+        self.setFixedSize(size, size)
+        self._art_pix: QPixmap | None = None
+        self._progress: float = 0.0
+
+    def set_art(self, pix: QPixmap | None) -> None:
+        if pix is None or pix.isNull():
+            if self._art_pix is not None:
+                self._art_pix = None
+                self.update()
+            return
+        dpr = 2
+        inner_d = max(10, self._size - 6)
+        s = inner_d * dpr
+        scaled = pix.scaled(
+            s,
+            s,
+            Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+            Qt.TransformationMode.SmoothTransformation,
+        )
+        cx = max(0, (scaled.width() - s) // 2)
+        cy = max(0, (scaled.height() - s) // 2)
+        cropped = scaled.copy(cx, cy, s, s)
+
+        out = QPixmap(s, s)
+        out.fill(Qt.GlobalColor.transparent)
+        p = QPainter(out)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+        path = QPainterPath()
+        path.addEllipse(0.0, 0.0, float(s), float(s))
+        p.setClipPath(path)
+        p.drawPixmap(0, 0, cropped)
+        p.end()
+        out.setDevicePixelRatio(float(dpr))
+        self._art_pix = out
+        self.update()
+
+    def set_progress(self, position: float, duration: float) -> None:
+        prog = max(0.0, min(1.0, float(position) / float(duration))) if duration > 0 else 0.0
+        if abs(prog - self._progress) >= 0.002:
+            self._progress = prog
+            self.update()
+
+    def clear(self) -> None:
+        self._art_pix = None
+        self._progress = 0.0
+        self.update()
+
+    def paintEvent(self, event) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+        w = float(self.width())
+        h = float(self.height())
+
+        pad = 3.0
+        inner_rect = QRectF(pad, pad, max(4.0, w - 2.0 * pad), max(4.0, h - 2.0 * pad))
+        if self._art_pix is not None:
+            p.drawPixmap(inner_rect.topLeft(), self._art_pix)
+        else:
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(255, 255, 255, 28))
+            p.drawEllipse(inner_rect)
+            p.setPen(QColor(255, 255, 255, 230))
+            f = QFont("Segoe UI", 8, QFont.Weight.ExtraBold)
+            p.setFont(f)
+            p.drawText(inner_rect, Qt.AlignmentFlag.AlignCenter, "♪")
+
+        ring_pad = 1.25
+        ring_rect = QRectF(ring_pad, ring_pad, max(6.0, w - 2.0 * ring_pad), max(6.0, h - 2.0 * ring_pad))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.setPen(QPen(QColor(255, 255, 255, 48), 1.65))
+        p.drawEllipse(ring_rect)
+
+        if self._progress > 0.001:
+            span = -int(round(self._progress * 360.0 * 16.0))
+            p.setPen(QPen(QColor(255, 255, 255, 245), 1.85, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            p.drawArc(ring_rect, 90 * 16, span)
+        p.end()

@@ -92,6 +92,7 @@ from pixo.ui.pixel_pets import PET_LABELS, PixelPetWidget
 from pixo.ui.themes import THEMES, build_stylesheet, get_theme
 from pixo.ui.widgets import (
     CalendarCard,
+    CircularArtProgress,
     CircularTimerRing,
     MicVuMeter,
     SlimVolumeBar,
@@ -813,9 +814,7 @@ class NotchWindow(QWidget):
         self._pill_pet = PixelPetWidget(self.cfg.pet, px_size=18)
         c_lay.addWidget(self._pill_pet)
 
-        self._pill_art = QLabel()
-        self._pill_art.setFixedSize(20, 20)
-        self._pill_art.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._pill_art = CircularArtProgress(size=24)
         self._pill_art.setVisible(False)
         c_lay.addWidget(self._pill_art)
 
@@ -2138,6 +2137,19 @@ class NotchWindow(QWidget):
         spacing_w = 6 * max(0, len(active) - 1)
         return max(74, content_w + spacing_w + 32)
 
+    def _media_pill_width(self) -> int:
+        """Fit compact pill horizontally to only what album art, title, and playing bars require."""
+        self._pill_title.ensurePolished()
+        title_w = max(22, self._pill_title.sizeHint().width())
+        parts = [self._pill_art.width(), title_w + 4]
+        if self._stats.mic_muted or self._stats.mic_active_apps:
+            parts.append(self._pill_dot.width())
+        if self._media.is_playing:
+            parts.append(self._pill_spec.width())
+        spacing_w = 6 * max(0, len(parts) - 1)
+        total = 28 + sum(parts) + spacing_w
+        return max(92, min(236, total))
+
     def _target_rect(self, mode: str) -> QRect:
         screens = QGuiApplication.screens()
         idx = self.cfg.monitor_index if 0 <= self.cfg.monitor_index < len(screens) else 0
@@ -2170,7 +2182,7 @@ class NotchWindow(QWidget):
                 w = 196
                 h = self.cfg.compact_height
             elif self._media.active and self._media.title:
-                w = 228
+                w = self._media_pill_width()
                 h = 34
             elif self._timer_running:
                 w = 190
@@ -2625,13 +2637,16 @@ class NotchWindow(QWidget):
             self._m_app_badge.setToolTip(info.app_display)
             self._m_app_badge.setVisible(True)
 
+            self._pill_art.set_progress(info.position, info.duration)
+
             thumb_sig = zlib.crc32(info.thumbnail_b64.encode("ascii", "ignore")) if info.thumbnail_b64 else 0
             art_key = f"{info.title}|{info.artist}|{thumb_sig}"
             if art_key != self._last_art_key:
                 self._last_art_key = art_key
                 self._media_art_pix = info.to_pixmap()
                 self._media_art_card_pix = rounded_pixmap(self._media_art_pix, 58, 14) if self._media_art_pix is not None else None
-                self._media_art_pill_pix = rounded_pixmap(self._media_art_pix, 20, 6) if self._media_art_pix is not None else None
+                self._media_art_pill_pix = None
+                self._pill_art.set_art(self._media_art_pix)
                 self._media_accent = extract_dominant_color(self._media_art_pix, self._theme.accent)
                 self._m_seek.set_colors(self._media_accent, self._theme.is_light)
                 self._m_spec.set_accent(self._media_accent.name())
@@ -2640,12 +2655,9 @@ class NotchWindow(QWidget):
 
             if self._media_art_card_pix is not None:
                 self._m_art.setPixmap(self._media_art_card_pix)
-                self._pill_art.setPixmap(self._media_art_pill_pix)
             else:
                 self._m_art.clear()
                 self._m_art.setText("♪")
-                self._pill_art.clear()
-                self._pill_art.setText("♪")
         else:
             self._m_title.setText("Nothing Playing")
             self._m_artist.setText("Play music in Spotify or browser")
@@ -2665,6 +2677,7 @@ class NotchWindow(QWidget):
             self._update_tint_target()
 
         now_active = info.active and bool(info.title)
+        self._refresh_pill()
         self._update_tint_target()
         if now_active != was_active and self._mode in (self.MODE_COMPACT, self.MODE_HIDDEN):
             want = self._rest_mode()
@@ -2672,7 +2685,8 @@ class NotchWindow(QWidget):
                 self._set_mode(want)
             elif self._mode == self.MODE_COMPACT:
                 self._reposition(animate=True)
-        self._refresh_pill()
+        elif now_active and self._mode == self.MODE_COMPACT and abs(self.width() - self._media_pill_width()) > 2:
+            self._reposition(animate=True)
         self._dock.update_media(info, self._media_art_pix, self._media_accent)
 
     def _on_audio_levels(self, levels: list) -> None:
@@ -2697,6 +2711,14 @@ class NotchWindow(QWidget):
         self._timer_ring.set_state(prog, left_str, self._theme.accent, self._theme.text_primary)
         now_str = time.strftime("%I:%M %p").lstrip("0")
         self._slim_clock.setText(now_str)
+        if self._media.active and self._media.is_playing and self._media.duration > 0:
+            if self._media.position < self._media.duration:
+                self._media.position += 1
+            self._pill_art.set_progress(self._media.position, self._media.duration)
+            self._m_seek.set_progress(self._media.position, self._media.duration)
+            self._m_pos.setText(_fmt_time(self._media.position))
+            rem = max(0, self._media.duration - self._media.position)
+            self._m_dur.setText(f"-{_fmt_time(rem)}")
         self._refresh_pill(now_str)
 
     def _on_fullscreen_changed(self, active: bool) -> None:
