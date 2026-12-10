@@ -65,6 +65,7 @@ from PyQt6.QtWidgets import (
 from pixo.config import NotchConfig, save_config, set_startup_enabled
 from pixo.services.ai_usage_service import AIUsageService, AIUsageSnapshot, fmt_tokens
 from pixo.services.audio_viz import AudioSpectrumMonitor
+from pixo.services.battery_service import PeripheralBattery, PeripheralBatteryMonitor
 from pixo.services.capture_service import CaptureService
 from pixo.services.device_test_service import DeviceTestService
 from pixo.services.media_service import MediaInfo, MediaService
@@ -240,7 +241,8 @@ class NotchWindow(QWidget):
     TAB_TEST = 7
     TAB_AI = 8
     TAB_VOLUME = 9
-    TAB_SETTINGS = 10
+    TAB_BATTERY = 10
+    TAB_SETTINGS = 11
 
     def __init__(self, cfg: NotchConfig, project_root) -> None:
         super().__init__()
@@ -257,6 +259,7 @@ class NotchWindow(QWidget):
         self._click_through_active = False
 
         self._media = MediaInfo()
+        self._batteries: List[PeripheralBattery] = []
         self._media_art_pix: Optional[QPixmap] = None
         self._media_art_card_pix: Optional[QPixmap] = None
         self._media_art_pill_pix: Optional[QPixmap] = None
@@ -313,6 +316,7 @@ class NotchWindow(QWidget):
         self._stats_worker: Optional[StatsWorker] = None
         self._own_ram_mb: float = 0.0
         self._media_svc = MediaService(self)
+        self._battery_mon = PeripheralBatteryMonitor(interval_ms=15000, parent=self)
         self._audio_viz = AudioSpectrumMonitor(num_bars=10, parent=self)
         self._online = OnlineInfoService(self)
         self._notifs = NotificationsService(self)
@@ -844,6 +848,13 @@ class NotchWindow(QWidget):
         c_lay.addWidget(self._pill_vol_bar)
         c_lay.addWidget(self._pill_vol_pct)
 
+        self._pill_batt = QLabel("")
+        self._pill_batt.setVisible(False)
+        self._pill_batt.setStyleSheet(
+            "font-family: 'Segoe UI', sans-serif; font-size: 10px; font-weight: 800; padding: 0 2px;"
+        )
+        c_lay.addWidget(self._pill_batt)
+
         self._root.addWidget(self._compact_w)
 
         # 2. Customizable Performance Overlay Strip (MODE_SLIM)
@@ -961,6 +972,7 @@ class NotchWindow(QWidget):
             ("test", "Mic, Audio & Camera Test"),
             ("ai", "AI Usage (Claude / Codex / Gemini)"),
             ("volume", "Volume Mixer"),
+            ("battery", "Peripheral Batteries"),
         ]
         self._nav_btns: List[_NavIconButton] = []
         for idx, (kind, tip) in enumerate(tab_specs):
@@ -1016,7 +1028,8 @@ class NotchWindow(QWidget):
         self._stack.addWidget(self._build_test_tab())        # 7
         self._stack.addWidget(self._build_ai_tab())          # 8
         self._stack.addWidget(self._build_volume_tab())      # 9
-        self._stack.addWidget(self._build_settings_tab())    # 10
+        self._stack.addWidget(self._build_battery_tab())     # 10
+        self._stack.addWidget(self._build_settings_tab())    # 11
         e_lay.addWidget(self._stack, 1)
 
         self._root.addWidget(self._exp_w)
@@ -1780,7 +1793,44 @@ class NotchWindow(QWidget):
         lay.addWidget(scroll, 1)
         return w
 
-    # ---------------- Tab 10: Settings ----------------
+    # ---------------- Tab 10: Wireless Peripheral Batteries ----------------
+
+    def _build_battery_tab(self) -> QWidget:
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        lay.setContentsMargins(2, 1, 2, 1)
+        lay.setSpacing(5)
+
+        top = QHBoxLayout()
+        top.setSpacing(6)
+        lbl = QLabel("Wireless Peripherals")
+        lbl.setStyleSheet("font-size: 11px; font-weight: 800;")
+        self._batt_count_lbl = QLabel("0 connected")
+        self._batt_count_lbl.setObjectName("muted")
+        self._batt_count_lbl.setStyleSheet("font-size: 10px;")
+        btn_ref = QPushButton("Refresh")
+        btn_ref.setFixedHeight(20)
+        btn_ref.setStyleSheet("font-size: 10px; padding: 1px 8px;")
+        btn_ref.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_ref.clicked.connect(self._battery_mon.refresh_now)
+        top.addWidget(lbl)
+        top.addWidget(self._batt_count_lbl, 1)
+        top.addWidget(btn_ref)
+        lay.addLayout(top)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        self._batt_host = QWidget()
+        self._batt_lay = QVBoxLayout(self._batt_host)
+        self._batt_lay.setContentsMargins(0, 0, 3, 0)
+        self._batt_lay.setSpacing(4)
+        self._batt_lay.addStretch()
+        scroll.setWidget(self._batt_host)
+        lay.addWidget(scroll, 1)
+        self._refresh_battery_tab()
+        return w
+
+    # ---------------- Tab 11: Settings ----------------
 
     def _build_settings_tab(self) -> QWidget:
         w = QWidget()
@@ -1958,6 +2008,7 @@ class NotchWindow(QWidget):
 
     def _connect_signals(self) -> None:
         self._media_svc.media_updated.connect(self._on_media_updated)
+        self._battery_mon.batteries_updated.connect(self._on_batteries_updated)
         self._audio_viz.levels_updated.connect(self._on_audio_levels)
         self._online.weather_updated.connect(self._on_weather_updated)
 
@@ -2067,6 +2118,7 @@ class NotchWindow(QWidget):
         self._dev_test.shutdown()
         self._wifi_share.stop()
         self._audio_viz.stop()
+        self._battery_mon.stop()
         self._media_svc.stop()
 
     # ---------------- Modes, Hover & Geometry ----------------
@@ -2191,6 +2243,9 @@ class NotchWindow(QWidget):
                 w = self.cfg.compact_width
                 if self._stats.mic_muted or self._stats.mic_active_apps:
                     w += 12
+                if self._batteries:
+                    self._pill_batt.ensurePolished()
+                    w += max(42, self._pill_batt.sizeHint().width() + 6)
                 h = self.cfg.compact_height
             if self._drag_hover:
                 w = max(w, 230)
@@ -2849,6 +2904,7 @@ class NotchWindow(QWidget):
             self._pill_art.setVisible(False)
             self._pill_spec.setVisible(False)
             self._pill_rec_lbl.setVisible(False)
+            self._pill_batt.setVisible(False)
             self._pill_title.setText("🔇" if self._stats.speaker_muted else "🔊")
             self._pill_vol_bar.set_value(self._stats.volume_pct, self._stats.speaker_muted)
             self._pill_vol_bar.setVisible(True)
@@ -2862,6 +2918,7 @@ class NotchWindow(QWidget):
             self._pill_pet.setVisible(False)
             self._pill_art.setVisible(False)
             self._pill_spec.setVisible(False)
+            self._pill_batt.setVisible(False)
             self._pill_title.setText("Recording")
             self._pill_rec_lbl.setText(f"● REC {_fmt_time(self._rec_elapsed)}")
             self._pill_rec_lbl.setVisible(True)
@@ -2872,20 +2929,113 @@ class NotchWindow(QWidget):
             self._pill_pet.setVisible(False)
             self._pill_art.setVisible(True)
             self._pill_spec.setVisible(self._media.is_playing)
+            self._pill_batt.setVisible(False)
             label = self._media.title.strip()
             if len(label) > 20:
                 label = label[:18] + "…"
             self._pill_title.setText(label)
             return
 
-        # Idle -> ONLY Cat + Time
+        # Idle -> Cat + Time (+ Wireless Battery if connected)
         self._pill_art.setVisible(False)
         self._pill_spec.setVisible(False)
         self._pill_pet.setVisible(self.cfg.pet != "none")
+        if self._batteries:
+            low = min(self._batteries, key=lambda b: b.battery_pct)
+            col = "#34D399" if low.battery_pct >= 50 else ("#FBBF24" if low.battery_pct >= 20 else "#FB7185")
+            bolt = "⚡" if low.charging else ""
+            self._pill_batt.setText(f"🔋 {low.battery_pct}%{bolt}")
+            self._pill_batt.setStyleSheet(
+                f"font-family: 'Segoe UI', sans-serif; font-size: 10px; font-weight: 800; color: {col}; padding: 0 2px;"
+            )
+            self._pill_batt.setToolTip("\n".join(f"{b.name} ({b.category_label}): {b.battery_pct}%" for b in self._batteries))
+            self._pill_batt.setVisible(True)
+        else:
+            self._pill_batt.setVisible(False)
         if self._timer_running:
             self._pill_title.setText(f"{now_str} · ⏱ {_fmt_time(self._timer_left_sec)}")
         else:
             self._pill_title.setText(now_str)
+
+    def _on_batteries_updated(self, items: List[PeripheralBattery]) -> None:
+        had_batt = bool(self._batteries)
+        self._batteries = list(items)
+        self._refresh_battery_tab()
+        self._refresh_pill()
+        if (had_batt != bool(self._batteries) or self._batteries) and self._mode == self.MODE_COMPACT and not (self._media.active and self._media.title):
+            self._reposition(animate=False)
+
+    def _refresh_battery_tab(self) -> None:
+        if not hasattr(self, "_batt_lay"):
+            return
+        while self._batt_lay.count() > 1:
+            it = self._batt_lay.takeAt(0)
+            if it and it.widget():
+                w_old = it.widget()
+                w_old.hide()
+                w_old.setParent(None)
+                w_old.deleteLater()
+
+        n = len(self._batteries)
+        self._batt_count_lbl.setText(f"{n} connected" if n != 1 else "1 connected")
+        if not self._batteries:
+            empty = QFrame()
+            empty.setObjectName("card")
+            el = QVBoxLayout(empty)
+            el.setContentsMargins(10, 10, 10, 10)
+            el.setSpacing(3)
+            t1 = QLabel("No wireless peripherals reporting battery")
+            t1.setStyleSheet("font-size: 11px; font-weight: 800;")
+            t2 = QLabel("Connect Bluetooth headphones, earbuds, mouse, keyboard, or controller.")
+            t2.setObjectName("muted")
+            t2.setWordWrap(True)
+            t2.setStyleSheet("font-size: 10px;")
+            el.addWidget(t1)
+            el.addWidget(t2)
+            self._batt_lay.insertWidget(0, empty)
+            return
+
+        for idx, b in enumerate(self._batteries):
+            card = QFrame()
+            card.setObjectName("card")
+            row = QHBoxLayout(card)
+            row.setContentsMargins(9, 6, 9, 6)
+            row.setSpacing(8)
+
+            ico = QLabel()
+            ico.setFixedSize(20, 20)
+            ico.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            ico.setPixmap(draw_icon(b.kind, self._theme.text_primary, 18).pixmap(18, 18))
+            row.addWidget(ico)
+
+            mid = QVBoxLayout()
+            mid.setSpacing(2)
+            nl = QLabel(b.name)
+            nl.setStyleSheet("font-size: 11px; font-weight: 800;")
+            cl = QLabel(b.category_label)
+            cl.setObjectName("muted")
+            cl.setStyleSheet("font-size: 9px;")
+            mid.addWidget(nl)
+            mid.addWidget(cl)
+            row.addLayout(mid, 1)
+
+            col = "#34D399" if b.battery_pct >= 50 else ("#FBBF24" if b.battery_pct >= 20 else "#FB7185")
+            bar_bg = QFrame()
+            bar_bg.setFixedSize(56, 6)
+            bar_bg.setStyleSheet("background: rgba(148, 163, 184, 0.22); border-radius: 3px;")
+            bar_fill = QFrame(bar_bg)
+            fill_w = max(4, int(56 * max(0, min(100, b.battery_pct)) / 100.0))
+            bar_fill.setGeometry(0, 0, fill_w, 6)
+            bar_fill.setStyleSheet(f"background: {col}; border-radius: 3px;")
+            row.addWidget(bar_bg)
+
+            pct_lbl = QLabel(f"{b.battery_pct}%{' ⚡' if b.charging else ''}")
+            pct_lbl.setFixedWidth(40)
+            pct_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            pct_lbl.setStyleSheet(f"font-size: 11px; font-weight: 800; color: {col};")
+            row.addWidget(pct_lbl)
+
+            self._batt_lay.insertWidget(idx, card)
 
     # ---------------- Notifications UI (App Icon + Rel Time) ----------------
 

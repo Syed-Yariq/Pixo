@@ -161,6 +161,40 @@ def draw_icon(kind: str, color: str = "#CBD5E1", size: int = 20) -> QIcon:
         sx, sy, sr = w * 0.74, w * 0.27, w * 0.10
         p.drawLine(QPointF(sx, sy - sr), QPointF(sx, sy + sr))
         p.drawLine(QPointF(sx - sr, sy), QPointF(sx + sr, sy))
+    elif kind == "battery":
+        p.drawRoundedRect(QRectF(w * 0.16, w * 0.30, w * 0.58, w * 0.40), 4.0, 4.0)
+        p.setBrush(QColor(color))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.drawRoundedRect(QRectF(w * 0.77, w * 0.41, w * 0.08, w * 0.18), 1.5, 1.5)
+        p.drawRoundedRect(QRectF(w * 0.23, w * 0.37, w * 0.36, w * 0.26), 2.0, 2.0)
+    elif kind == "headphones":
+        p.drawArc(QRectF(w * 0.22, w * 0.20, w * 0.56, w * 0.54), 0 * 16, 180 * 16)
+        p.drawRoundedRect(QRectF(w * 0.18, w * 0.48, w * 0.14, w * 0.28), 3.0, 3.0)
+        p.drawRoundedRect(QRectF(w * 0.68, w * 0.48, w * 0.14, w * 0.28), 3.0, 3.0)
+    elif kind == "earbuds":
+        p.drawEllipse(QRectF(w * 0.20, w * 0.26, w * 0.22, w * 0.22))
+        p.drawLine(QPointF(w * 0.33, w * 0.48), QPointF(w * 0.33, w * 0.74))
+        p.drawEllipse(QRectF(w * 0.58, w * 0.26, w * 0.22, w * 0.22))
+        p.drawLine(QPointF(w * 0.67, w * 0.48), QPointF(w * 0.67, w * 0.74))
+    elif kind == "mouse":
+        p.drawRoundedRect(QRectF(w * 0.30, w * 0.18, w * 0.40, w * 0.64), 8.0, 8.0)
+        p.drawLine(QPointF(w * 0.50, w * 0.28), QPointF(w * 0.50, w * 0.42))
+    elif kind == "keyboard":
+        p.drawRoundedRect(QRectF(w * 0.14, w * 0.28, w * 0.72, w * 0.44), 4.0, 4.0)
+        p.drawLine(QPointF(w * 0.26, w * 0.42), QPointF(w * 0.74, w * 0.42))
+        p.drawLine(QPointF(w * 0.30, w * 0.58), QPointF(w * 0.70, w * 0.58))
+    elif kind == "controller":
+        p.drawRoundedRect(QRectF(w * 0.16, w * 0.30, w * 0.68, w * 0.40), 8.0, 8.0)
+        p.drawLine(QPointF(w * 0.28, w * 0.50), QPointF(w * 0.40, w * 0.50))
+        p.drawLine(QPointF(w * 0.34, w * 0.44), QPointF(w * 0.34, w * 0.56))
+        p.drawPoint(QPointF(w * 0.66, w * 0.46))
+        p.drawPoint(QPointF(w * 0.72, w * 0.54))
+    elif kind in ("bluetooth", "pc"):
+        p.drawLine(QPointF(w * 0.48, w * 0.18), QPointF(w * 0.48, w * 0.82))
+        p.drawLine(QPointF(w * 0.48, w * 0.18), QPointF(w * 0.68, w * 0.34))
+        p.drawLine(QPointF(w * 0.68, w * 0.34), QPointF(w * 0.32, w * 0.64))
+        p.drawLine(QPointF(w * 0.48, w * 0.82), QPointF(w * 0.68, w * 0.66))
+        p.drawLine(QPointF(w * 0.68, w * 0.66), QPointF(w * 0.32, w * 0.36))
     elif kind == "settings":
         p.drawEllipse(QPointF(w * 0.5, w * 0.5), w * 0.16, w * 0.16)
         import math
