@@ -665,9 +665,9 @@ class NotchWindow(QWidget):
             p.end()
             return
         else:
-            dot_res = self._dot_reserve()
-            pill_w = max(8, self.width() - dot_res)
-            rect = QRectF(2, 2, max(4, pill_w - 4), max(4, self.height() - 4))
+            dot_pad = self._dot_reserve()
+            pill_w = max(8, self.width() - 2 * dot_pad)
+            rect = QRectF(dot_pad + 2, 2, max(4, pill_w - 4), max(4, self.height() - 4))
             radius = self._pill_radius(self._mode, rect.height())
 
         t = self._bg_tint_strength
@@ -675,8 +675,9 @@ class NotchWindow(QWidget):
 
         # Steady-state non-wave pills use 4x->2x supersampled MSAA background for zero corner pixelation
         if not self._animating and not glass_tint and not (self._media_art_pix is not None and self._mode == self.MODE_EXPANDED and self._current_tab == self.TAB_MEDIA and t > 0.01):
-            bg_w = max(1, self.width() - (self._dot_reserve() if not self._animating else 0))
-            p.drawPixmap(0, 0, self._get_notch_pill_bg(bg_w, max(1, self.height()), radius, self._drag_hover))
+            dot_pad = self._dot_reserve()
+            bg_w = max(1, self.width() - 2 * dot_pad)
+            p.drawPixmap(dot_pad, 0, self._get_notch_pill_bg(bg_w, max(1, self.height()), radius, self._drag_hover))
             if self._mode == self.MODE_TOAST and self._toast_progress > 0.01:
                 pw = max(0.0, (rect.width() - 36.0) * self._toast_progress)
                 p.setPen(Qt.PenStyle.NoPen)
@@ -810,7 +811,7 @@ class NotchWindow(QWidget):
         return None
 
     def _dot_reserve(self) -> int:
-        return 14 if (self._mode == self.MODE_COMPACT and self._mic_dot_color() is not None) else 0
+        return 14 if self._mode == self.MODE_COMPACT else 0
 
     def _paint_external_mic_dot(self, p: QPainter) -> None:
         if self._animating or self._mode != self.MODE_COMPACT:
@@ -818,7 +819,7 @@ class NotchWindow(QWidget):
         col = self._mic_dot_color()
         if col is None:
             return
-        cx = self.width() - 5.5
+        cx = self.width() - 7.0
         cy = self.height() / 2.0
         p.save()
         p.setPen(QPen(QColor(0, 0, 0, 95), 1.0))
@@ -2266,21 +2267,19 @@ class NotchWindow(QWidget):
                 w = 196
                 h = self.cfg.compact_height
             elif self._media.active and self._media.is_playing and self._media.title:
-                w = self._media_pill_width()
+                w = self._media_pill_width() + 28
                 h = 34
             elif self._timer_running:
-                w = 190
+                w = 190 + 28
                 h = self.cfg.compact_height
             else:
-                w = self.cfg.compact_width
+                w = self.cfg.compact_width + 28
                 if self._batteries:
                     self._pill_batt.ensurePolished()
                     w += max(42, self._pill_batt.sizeHint().width() + 6)
                 h = self.cfg.compact_height
-            if self._mic_dot_color() is not None:
-                w += 14
             if self._drag_hover:
-                w = max(w, 230)
+                w = max(w, 230 + 28)
 
         if np == "bottom":
             x = geo.x() + (geo.width() - w) // 2
@@ -2467,7 +2466,8 @@ class NotchWindow(QWidget):
             return
         prev = self._mode
         self._mode = mode
-        self._root.setContentsMargins(8, 3, 8 + self._dot_reserve(), 5)
+        dot_pad = self._dot_reserve()
+        self._root.setContentsMargins(8 + dot_pad, 3, 8 + dot_pad, 5)
         is_exp = mode == self.MODE_EXPANDED
 
         if mode == self.MODE_HIDDEN:
@@ -2773,7 +2773,7 @@ class NotchWindow(QWidget):
                 self._set_mode(want)
             elif self._mode == self.MODE_COMPACT:
                 self._reposition(animate=True)
-        elif now_playing and self._mode == self.MODE_COMPACT and abs(self.width() - (self._media_pill_width() + self._dot_reserve())) > 2:
+        elif now_playing and self._mode == self.MODE_COMPACT and abs(self.width() - (self._media_pill_width() + 28)) > 2:
             self._reposition(animate=True)
         self._dock.update_media(info, self._media_art_pix, self._media_accent)
 
@@ -2927,7 +2927,9 @@ class NotchWindow(QWidget):
             self._hdr_dot.setStyleSheet("border-radius: 3px; background: #F59E0B;")
         else:
             self._hdr_dot.setStyleSheet("border-radius: 3px; background: #34D399;")
-        self._root.setContentsMargins(8, 3, 8 + self._dot_reserve(), 5)
+        dot_pad = self._dot_reserve()
+        self._root.setContentsMargins(8 + dot_pad, 3, 8 + dot_pad, 5)
+        self.update()
 
         if self._vol_hud_active:
             self._pill_pet.setVisible(False)

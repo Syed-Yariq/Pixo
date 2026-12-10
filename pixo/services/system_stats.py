@@ -1086,8 +1086,10 @@ class SystemMonitor:
                                 state = ctrl.GetState()
                                 if state == 1:  # AudioSessionStateActive
                                     c2 = ctrl.QueryInterface(IAudioSessionControl2)
-                                    pid = c2.GetProcessId()
-                                    exe = self._pid_to_exe(int(pid))
+                                    pid = int(c2.GetProcessId())
+                                    if pid == os.getpid():
+                                        continue
+                                    exe = self._pid_to_exe(pid)
                                     if exe:
                                         label = _prettify_app_name(exe)
                                         if label not in seen_active:
