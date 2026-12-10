@@ -782,23 +782,27 @@ class DockWindow(QWidget):
 
     def show_app_drawer_menu(self) -> None:
         """Quick app manager / hidden-icons drawer anchored to the chevron button."""
-        from pixo.services.taskbar_service import close_app_windows, focus_app_window
+        try:
+            from pixo.services.taskbar_service import close_app_windows, focus_app_window, launch_target
 
-        menu = QMenu(self)
-        running = [b.item for b in self._app_btns if b.item.running]
-        if running:
-            hdr = menu.addAction("Running Apps")
-            hdr.setEnabled(False)
-            for item in running:
-                sub = menu.addMenu(item.icon, item.title)
-                sub.addAction("Switch / Focus", lambda it=item: focus_app_window(it))
-                sub.addAction("Close Window(s)", lambda it=item: close_app_windows(it))
-            menu.addSeparator()
-        menu.addAction("Pin App to Dock...", self.pick_and_pin_app)
-        menu.addAction("Task Manager", lambda: launch_target("taskmgr.exe"))
-        menu.addAction("Customize Dock...", self.open_customizer_requested.emit)
-        pos = self._btn_overflow.mapToGlobal(QPoint(0, -8))
-        menu.exec(pos)
+            menu = QMenu(self)
+            running = [b.item for b in self._app_btns if b.item.running]
+            if running:
+                hdr = menu.addAction("Running Apps")
+                hdr.setEnabled(False)
+                for item in running:
+                    sub = menu.addMenu(item.icon, item.title)
+                    sub.addAction("Switch / Focus", lambda _=False, it=item: focus_app_window(it))
+                    sub.addAction("Close Window(s)", lambda _=False, it=item: close_app_windows(it))
+                menu.addSeparator()
+            menu.addAction("Pin App to Dock...", self.pick_and_pin_app)
+            menu.addAction("Task Manager", lambda _=False: launch_target("taskmgr.exe"))
+            menu.addAction("Customize Dock...", self.open_customizer_requested.emit)
+            pos = self._btn_overflow.mapToGlobal(QPoint(0, -8))
+            self.activateWindow()
+            menu.exec(pos)
+        except Exception:
+            pass
 
     def contextMenuEvent(self, event) -> None:
         self._show_dock_menu(event.globalPos())

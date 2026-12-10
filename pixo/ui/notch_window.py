@@ -665,20 +665,24 @@ class NotchWindow(QWidget):
             p.end()
             return
         else:
-            rect = QRectF(self.rect().adjusted(2, 2, -2, -2))
+            dot_res = self._dot_reserve()
+            pill_w = max(8, self.width() - dot_res)
+            rect = QRectF(2, 2, max(4, pill_w - 4), max(4, self.height() - 4))
             radius = self._pill_radius(self._mode, rect.height())
 
         t = self._bg_tint_strength
         glass_tint = t > 0.01 and self._is_glass_theme()
 
-        # Steady-state non-wave pills use 2x supersampled MSAA background for zero corner pixelation
+        # Steady-state non-wave pills use 4x->2x supersampled MSAA background for zero corner pixelation
         if not self._animating and not glass_tint and not (self._media_art_pix is not None and self._mode == self.MODE_EXPANDED and self._current_tab == self.TAB_MEDIA and t > 0.01):
-            p.drawPixmap(0, 0, self._get_notch_pill_bg(max(1, self.width()), max(1, self.height()), radius, self._drag_hover))
+            bg_w = max(1, self.width() - (self._dot_reserve() if not self._animating else 0))
+            p.drawPixmap(0, 0, self._get_notch_pill_bg(bg_w, max(1, self.height()), radius, self._drag_hover))
             if self._mode == self.MODE_TOAST and self._toast_progress > 0.01:
                 pw = max(0.0, (rect.width() - 36.0) * self._toast_progress)
                 p.setPen(Qt.PenStyle.NoPen)
                 p.setBrush(QColor(self._theme.accent))
                 p.drawRoundedRect(QRectF(rect.x() + 18.0, rect.bottom() - 4.0, pw, 2.2), 1.1, 1.1)
+            self._paint_external_mic_dot(p)
             p.end()
             return
 
@@ -795,7 +799,32 @@ class NotchWindow(QWidget):
             p.setBrush(QColor(255, 255, 255, 130))
             p.drawRoundedRect(int(bx), int(by), int(bar_w), 2, 1, 1)
             p.restore()
+        self._paint_external_mic_dot(p)
         p.end()
+
+    def _mic_dot_color(self) -> Optional[QColor]:
+        if self._stats.mic_muted:
+            return QColor("#FB7185")
+        if self._stats.mic_active_apps:
+            return QColor("#F59E0B")
+        return None
+
+    def _dot_reserve(self) -> int:
+        return 14 if (self._mode == self.MODE_COMPACT and self._mic_dot_color() is not None) else 0
+
+    def _paint_external_mic_dot(self, p: QPainter) -> None:
+        if self._animating or self._mode != self.MODE_COMPACT:
+            return
+        col = self._mic_dot_color()
+        if col is None:
+            return
+        cx = self.width() - 5.5
+        cy = self.height() / 2.0
+        p.save()
+        p.setPen(QPen(QColor(0, 0, 0, 95), 1.0))
+        p.setBrush(col)
+        p.drawEllipse(QPointF(cx, cy), 3.6, 3.6)
+        p.restore()
 
     # ---------------- UI Construction ----------------
 
@@ -2199,8 +2228,6 @@ class NotchWindow(QWidget):
         self._pill_title.ensurePolished()
         title_w = max(22, self._pill_title.sizeHint().width())
         parts = [self._pill_art.width(), title_w + 4]
-        if self._stats.mic_muted or self._stats.mic_active_apps:
-            parts.append(self._pill_dot.width())
         if self._media.is_playing:
             parts.append(self._pill_spec.width())
         spacing_w = 6 * max(0, len(parts) - 1)
@@ -2238,7 +2265,7 @@ class NotchWindow(QWidget):
             elif self._capture.is_recording:
                 w = 196
                 h = self.cfg.compact_height
-            elif self._media.active and self._media.title:
+            elif self._media.active and self._media.is_playing and self._media.title:
                 w = self._media_pill_width()
                 h = 34
             elif self._timer_running:
@@ -2246,12 +2273,12 @@ class NotchWindow(QWidget):
                 h = self.cfg.compact_height
             else:
                 w = self.cfg.compact_width
-                if self._stats.mic_muted or self._stats.mic_active_apps:
-                    w += 12
                 if self._batteries:
                     self._pill_batt.ensurePolished()
                     w += max(42, self._pill_batt.sizeHint().width() + 6)
                 h = self.cfg.compact_height
+            if self._mic_dot_color() is not None:
+                w += 14
             if self._drag_hover:
                 w = max(w, 230)
 
@@ -2440,6 +2467,7 @@ class NotchWindow(QWidget):
             return
         prev = self._mode
         self._mode = mode
+        self._root.setContentsMargins(8, 3, 8 + self._dot_reserve(), 5)
         is_exp = mode == self.MODE_EXPANDED
 
         if mode == self.MODE_HIDDEN:
@@ -2672,7 +2700,7 @@ class NotchWindow(QWidget):
     # ---------------- Album-Adaptive Media Player ----------------
 
     def _on_media_updated(self, info: MediaInfo) -> None:
-        was_active = self._media.active and bool(self._media.title)
+        was_playing = self._media.active and self._media.is_playing and bool(self._media.title)
         self._media = info
 
         self._pill_pet.set_music_mode(info.is_playing)
@@ -2736,16 +2764,16 @@ class NotchWindow(QWidget):
             self._last_art_key = ""
             self._update_tint_target()
 
-        now_active = info.active and bool(info.title)
+        now_playing = info.active and info.is_playing and bool(info.title)
         self._refresh_pill()
         self._update_tint_target()
-        if now_active != was_active and self._mode in (self.MODE_COMPACT, self.MODE_HIDDEN):
+        if now_playing != was_playing and self._mode in (self.MODE_COMPACT, self.MODE_HIDDEN):
             want = self._rest_mode()
             if want != self._mode:
                 self._set_mode(want)
             elif self._mode == self.MODE_COMPACT:
                 self._reposition(animate=True)
-        elif now_active and self._mode == self.MODE_COMPACT and abs(self.width() - self._media_pill_width()) > 2:
+        elif now_playing and self._mode == self.MODE_COMPACT and abs(self.width() - (self._media_pill_width() + self._dot_reserve())) > 2:
             self._reposition(animate=True)
         self._dock.update_media(info, self._media_art_pix, self._media_accent)
 
@@ -2892,17 +2920,14 @@ class NotchWindow(QWidget):
         if now_str is None:
             now_str = time.strftime("%I:%M %p").lstrip("0")
 
+        self._pill_dot.setVisible(False)
         if self._stats.mic_muted:
-            self._pill_dot.setStyleSheet("border-radius: 3px; background: #FB7185;")
-            self._pill_dot.setVisible(True)
             self._hdr_dot.setStyleSheet("border-radius: 3px; background: #FB7185;")
         elif self._stats.mic_active_apps:
-            self._pill_dot.setStyleSheet("border-radius: 3px; background: #F59E0B;")
-            self._pill_dot.setVisible(True)
             self._hdr_dot.setStyleSheet("border-radius: 3px; background: #F59E0B;")
         else:
-            self._pill_dot.setVisible(False)
             self._hdr_dot.setStyleSheet("border-radius: 3px; background: #34D399;")
+        self._root.setContentsMargins(8, 3, 8 + self._dot_reserve(), 5)
 
         if self._vol_hud_active:
             self._pill_pet.setVisible(False)
@@ -2930,10 +2955,10 @@ class NotchWindow(QWidget):
             return
         self._pill_rec_lbl.setVisible(False)
 
-        if self._media.active and self._media.title:
+        if self._media.active and self._media.is_playing and self._media.title:
             self._pill_pet.setVisible(False)
             self._pill_art.setVisible(True)
-            self._pill_spec.setVisible(self._media.is_playing)
+            self._pill_spec.setVisible(True)
             self._pill_batt.setVisible(False)
             label = self._media.title.strip()
             if len(label) > 20:
@@ -2967,7 +2992,7 @@ class NotchWindow(QWidget):
         self._batteries = list(items)
         self._refresh_battery_tab()
         self._refresh_pill()
-        if (had_batt != bool(self._batteries) or self._batteries) and self._mode == self.MODE_COMPACT and not (self._media.active and self._media.title):
+        if (had_batt != bool(self._batteries) or self._batteries) and self._mode == self.MODE_COMPACT and not (self._media.active and self._media.is_playing and self._media.title):
             self._reposition(animate=False)
 
     def _refresh_battery_tab(self) -> None:
@@ -3932,8 +3957,7 @@ class NotchWindow(QWidget):
         self._on_media_vol_changed(nxt)
 
     def _on_dock_tray_overflow(self) -> None:
-        if not self._taskbar_ctrl.open_tray_overflow():
-            self._dock.show_app_drawer_menu()
+        self._dock.show_app_drawer_menu()
         self._sync_dock_state()
 
     def _apply_taskbar_autohide(self, on: bool) -> None:

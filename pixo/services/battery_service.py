@@ -7,7 +7,7 @@ import re
 import threading
 from ctypes import wintypes
 from dataclasses import dataclass
-from typing import List, Tuple
+from typing import List, Optional, Tuple
 
 from PyQt6.QtCore import QObject, QTimer, pyqtSignal
 
@@ -124,7 +124,7 @@ def _classify_device(name: str, dev_class: str, inst_id: str) -> Tuple[str, str]
     if any(
         k in text
         for k in (
-            "mouse", "g pro", "superlight", "viper", "deathadder", "basilisk",
+            "mouse", "g pro", "pro x", "superlight", "viper", "deathadder", "basilisk",
             "mx master", "mx anywhere", "aerox", "model o", "orochi", "g305", "g502",
         )
     ):
@@ -132,7 +132,7 @@ def _classify_device(name: str, dev_class: str, inst_id: str) -> Tuple[str, str]
     if any(
         k in text
         for k in (
-            "keyboard", "keychron", "k380", "mx keys", "g915", "blackwidow",
+            "keyboard", "keychron", "aula", "k380", "mx keys", "g915", "blackwidow",
             "huntsman", "wooting", "nuphy", "anne pro", "rk61",
         )
     ):
@@ -143,6 +143,220 @@ def _classify_device(name: str, dev_class: str, inst_id: str) -> Tuple[str, str]
     ):
         return "controller", "Controller"
     return "bluetooth", "Wireless"
+
+
+class _SP_DEVICE_INTERFACE_DATA(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("InterfaceClassGuid", _GUID),
+        ("Flags", wintypes.DWORD),
+        ("Reserved", ctypes.c_void_p),
+    ]
+
+
+class _HIDP_CAPS(ctypes.Structure):
+    _fields_ = [
+        ("Usage", wintypes.WORD),
+        ("UsagePage", wintypes.WORD),
+        ("InputReportByteLength", wintypes.WORD),
+        ("OutputReportByteLength", wintypes.WORD),
+        ("FeatureReportByteLength", wintypes.WORD),
+        ("Reserved", wintypes.WORD * 17),
+        ("NumberLinkCollectionNodes", wintypes.WORD),
+        ("NumberInputButtonCaps", wintypes.WORD),
+        ("NumberInputValueCaps", wintypes.WORD),
+        ("NumberInputDataIndices", wintypes.WORD),
+        ("NumberOutputButtonCaps", wintypes.WORD),
+        ("NumberOutputValueCaps", wintypes.WORD),
+        ("NumberOutputDataIndices", wintypes.WORD),
+        ("NumberFeatureButtonCaps", wintypes.WORD),
+        ("NumberFeatureValueCaps", wintypes.WORD),
+        ("NumberFeatureDataIndices", wintypes.WORD),
+    ]
+
+
+class _OVERLAPPED(ctypes.Structure):
+    _fields_ = [
+        ("Internal", ctypes.c_void_p),
+        ("InternalHigh", ctypes.c_void_p),
+        ("Offset", wintypes.DWORD),
+        ("OffsetHigh", wintypes.DWORD),
+        ("hEvent", wintypes.HANDLE),
+    ]
+
+
+def _query_logitech_hidpp() -> List[PeripheralBattery]:
+    """Query Logitech LIGHTSPEED / Unifying / Bolt 2.4GHz wireless peripherals via HID++ 2.0."""
+    out: List[PeripheralBattery] = []
+    try:
+        k32 = ctypes.windll.kernel32
+        hid = ctypes.windll.hid
+        sa = ctypes.windll.setupapi
+
+        k32.CreateFileW.restype = wintypes.HANDLE
+        k32.CreateFileW.argtypes = [
+            wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
+            wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
+        ]
+        k32.CreateEventW.restype = wintypes.HANDLE
+        k32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        k32.GetOverlappedResult.argtypes = [
+            wintypes.HANDLE, ctypes.POINTER(_OVERLAPPED), ctypes.POINTER(wintypes.DWORD), wintypes.BOOL
+        ]
+        k32.CancelIoEx.argtypes = [wintypes.HANDLE, ctypes.POINTER(_OVERLAPPED)]
+        k32.WriteFile.argtypes = [
+            wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD,
+            ctypes.POINTER(wintypes.DWORD), ctypes.POINTER(_OVERLAPPED),
+        ]
+        k32.ReadFile.argtypes = [
+            wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD,
+            ctypes.POINTER(wintypes.DWORD), ctypes.POINTER(_OVERLAPPED),
+        ]
+        hid.HidD_GetPreparsedData.argtypes = [wintypes.HANDLE, ctypes.POINTER(ctypes.c_void_p)]
+        hid.HidP_GetCaps.argtypes = [ctypes.c_void_p, ctypes.POINTER(_HIDP_CAPS)]
+        hid.HidD_FreePreparsedData.argtypes = [ctypes.c_void_p]
+
+        hid_guid = _GUID()
+        hid.HidD_GetHidGuid(ctypes.byref(hid_guid))
+        sa.SetupDiGetClassDevsW.argtypes = [ctypes.POINTER(_GUID), wintypes.LPCWSTR, wintypes.HWND, wintypes.DWORD]
+        sa.SetupDiGetClassDevsW.restype = wintypes.HANDLE
+        sa.SetupDiEnumDeviceInterfaces.argtypes = [
+            wintypes.HANDLE, ctypes.c_void_p, ctypes.POINTER(_GUID),
+            wintypes.DWORD, ctypes.POINTER(_SP_DEVICE_INTERFACE_DATA),
+        ]
+        sa.SetupDiGetDeviceInterfaceDetailW.argtypes = [
+            wintypes.HANDLE, ctypes.POINTER(_SP_DEVICE_INTERFACE_DATA),
+            ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p,
+        ]
+        sa.SetupDiDestroyDeviceInfoList.argtypes = [wintypes.HANDLE]
+
+        h_devs = sa.SetupDiGetClassDevsW(ctypes.byref(hid_guid), None, None, 0x12)
+        if not h_devs or h_devs == _INVALID_HANDLE_VALUE:
+            return out
+
+        hidpp_paths: List[str] = []
+        try:
+            ifd = _SP_DEVICE_INTERFACE_DATA()
+            ifd.cbSize = ctypes.sizeof(ifd)
+            idx = 0
+            ptr_hdr = 8 if ctypes.sizeof(ctypes.c_void_p) == 8 else 6
+            while sa.SetupDiEnumDeviceInterfaces(h_devs, None, ctypes.byref(hid_guid), idx, ctypes.byref(ifd)):
+                idx += 1
+                req = wintypes.DWORD()
+                sa.SetupDiGetDeviceInterfaceDetailW(h_devs, ctypes.byref(ifd), None, 0, ctypes.byref(req), None)
+                if req.value < 8:
+                    continue
+                buf = ctypes.create_string_buffer(req.value)
+                ctypes.cast(buf, ctypes.POINTER(wintypes.DWORD))[0] = ptr_hdr
+                if sa.SetupDiGetDeviceInterfaceDetailW(h_devs, ctypes.byref(ifd), buf, req.value, None, None):
+                    dp = ctypes.wstring_at(ctypes.addressof(buf) + 4)
+                    if "vid_046d" in dp.lower():
+                        hidpp_paths.append(dp)
+        finally:
+            sa.SetupDiDestroyDeviceInfoList(h_devs)
+
+        seen_names: set[str] = set()
+        for dp in hidpp_paths:
+            fh = k32.CreateFileW(dp, 0xC0000000, 3, None, 3, 0x40000000, None)
+            if fh == _INVALID_HANDLE_VALUE:
+                continue
+            ev = k32.CreateEventW(None, True, False, None)
+            try:
+                pp = ctypes.c_void_p()
+                if not hid.HidD_GetPreparsedData(fh, ctypes.byref(pp)):
+                    continue
+                caps = _HIDP_CAPS()
+                hid.HidP_GetCaps(pp, ctypes.byref(caps))
+                hid.HidD_FreePreparsedData(pp)
+                if caps.UsagePage != 0xFF00 or caps.OutputReportByteLength < 20 or caps.InputReportByteLength < 20:
+                    continue
+
+                def _xfer(pkt: List[int]) -> Optional[List[int]]:
+                    ov_w = _OVERLAPPED(hEvent=ev)
+                    b = (ctypes.c_ubyte * 20)(*pkt)
+                    wr = wintypes.DWORD()
+                    k32.ResetEvent(ev)
+                    k32.WriteFile(fh, b, 20, ctypes.byref(wr), ctypes.byref(ov_w))
+                    k32.WaitForSingleObject(ev, 200)
+                    for _ in range(4):
+                        ov_r = _OVERLAPPED(hEvent=ev)
+                        rb = (ctypes.c_ubyte * 20)()
+                        rd = wintypes.DWORD()
+                        k32.ResetEvent(ev)
+                        ok = k32.ReadFile(fh, rb, 20, ctypes.byref(rd), ctypes.byref(ov_r))
+                        if not ok:
+                            if k32.WaitForSingleObject(ev, 200) != 0:
+                                k32.CancelIoEx(fh, ctypes.byref(ov_r))
+                                return None
+                            k32.GetOverlappedResult(fh, ctypes.byref(ov_r), ctypes.byref(rd), False)
+                        if rd.value >= 7 and rb[0] in (0x10, 0x11) and rb[1] == pkt[1]:
+                            return list(rb)
+                    return None
+
+                for dev_idx in (0x01, 0x02, 0x03, 0x04):
+                    # Feature 0x1004 = UnifiedBattery, fallback 0x1000 = BatteryLevelStatus
+                    r = _xfer([0x11, dev_idx, 0x00, 0x0F, 0x10, 0x04] + [0] * 14)
+                    pct: Optional[int] = None
+                    charging = False
+                    if r and r[2] == 0x00 and r[4] != 0:
+                        st = _xfer([0x11, dev_idx, r[4], 0x1F] + [0] * 16)
+                        if st and st[2] == r[4] and 0 <= st[4] <= 100:
+                            pct = int(st[4])
+                            charging = st[6] in (1, 2, 3)
+                    else:
+                        r2 = _xfer([0x11, dev_idx, 0x00, 0x0F, 0x10, 0x00] + [0] * 14)
+                        if r2 and r2[2] == 0x00 and r2[4] != 0:
+                            st2 = _xfer([0x11, dev_idx, r2[4], 0x0F] + [0] * 16)
+                            if st2 and st2[2] == r2[4] and 0 <= st2[4] <= 100:
+                                pct = int(st2[4])
+                                charging = st2[6] in (1, 2, 3)
+
+                    if pct is None:
+                        continue
+
+                    # Query device name via feature 0x0005 (DeviceNameType)
+                    dev_name = "Logitech Wireless"
+                    rn = _xfer([0x11, dev_idx, 0x00, 0x0F, 0x00, 0x05] + [0] * 14)
+                    if rn and rn[2] == 0x00 and rn[4] != 0:
+                        f_name = rn[4]
+                        rc = _xfer([0x11, dev_idx, f_name, 0x0F] + [0] * 16)
+                        if rc and rc[2] == f_name:
+                            nlen = min(48, int(rc[4]))
+                            chunks = bytearray()
+                            off = 0
+                            while off < nlen:
+                                rp = _xfer([0x11, dev_idx, f_name, 0x1F, off] + [0] * 15)
+                                if not rp or rp[2] != f_name:
+                                    break
+                                chunks.extend(rp[4:20])
+                                off += 16
+                            raw_nm = chunks[:nlen].decode("utf-8", "ignore").strip("\x00 ").strip()
+                            if raw_nm:
+                                dev_name = raw_nm
+
+                    if dev_name.lower() in seen_names:
+                        continue
+                    seen_names.add(dev_name.lower())
+                    kind, cat = _classify_device(dev_name, "", dp)
+                    if kind == "bluetooth":
+                        kind, cat = "mouse", "Mouse"
+                    out.append(
+                        PeripheralBattery(
+                            id=f"hidpp:{dp}:{dev_idx}",
+                            name=dev_name,
+                            kind=kind,
+                            category_label=cat,
+                            battery_pct=pct,
+                            charging=charging,
+                        )
+                    )
+            finally:
+                if ev:
+                    k32.CloseHandle(ev)
+                k32.CloseHandle(fh)
+    except Exception:
+        pass
+    return out
 
 
 def query_peripheral_batteries() -> List[PeripheralBattery]:
@@ -248,7 +462,14 @@ def query_peripheral_batteries() -> List[PeripheralBattery]:
     except Exception:
         pass
 
-    # 2. XInput Wireless Controllers (Xbox / XInput gamepads)
+    # 2. Logitech 2.4GHz LIGHTSPEED / Unifying / Bolt HID++ 2.0 devices
+    for item in _query_logitech_hidpp():
+        norm = item.name.lower()
+        if norm not in seen_names:
+            seen_names[norm] = len(results)
+            results.append(item)
+
+    # 3. XInput Wireless Controllers (Xbox / XInput gamepads)
     try:
         xinput = None
         for dll_name in ("xinput1_4", "xinput9_1_0"):
