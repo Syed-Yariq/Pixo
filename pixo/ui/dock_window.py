@@ -89,6 +89,33 @@ def _draw_start_pixmap(color: str, size: int = 20) -> QPixmap:
     return pix
 
 
+def _draw_chevron_pixmap(color: str, size: int = 16) -> QPixmap:
+    """Crisp 4x HiDPI up-chevron icon for hidden system tray icons / app drawer."""
+    scale = 4
+    s = size * scale
+    pix = QPixmap(s, s)
+    pix.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pix)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    p.setPen(
+        QPen(
+            QColor(color),
+            2.2 * scale,
+            Qt.PenStyle.SolidLine,
+            Qt.PenCapStyle.RoundCap,
+            Qt.PenJoinStyle.RoundJoin,
+        )
+    )
+    path = QPainterPath()
+    path.moveTo(s * 0.24, s * 0.62)
+    path.lineTo(s * 0.50, s * 0.36)
+    path.lineTo(s * 0.76, s * 0.62)
+    p.drawPath(path)
+    p.end()
+    pix.setDevicePixelRatio(float(scale))
+    return pix
+
+
 def _draw_wifi_pixmap(connected: bool, color: str, size: int = 16) -> QPixmap:
     scale = 2
     s = size * scale
@@ -315,6 +342,7 @@ class DockWindow(QWidget):
     media_play_pause_requested = pyqtSignal()
     volume_step_requested = pyqtSignal(int)
     volume_mute_requested = pyqtSignal()
+    tray_overflow_requested = pyqtSignal()
 
     def __init__(self, cfg: NotchConfig, parent=None) -> None:
         super().__init__(parent)
@@ -439,6 +467,12 @@ class DockWindow(QWidget):
         self._tray_lay.setContentsMargins(0, 0, 0, 0)
         self._tray_lay.setSpacing(5)
 
+        self._btn_overflow = _DockIconButton(26)
+        self._btn_overflow.setToolTip("Show hidden icons & app drawer (Right-click for Quick Manager)")
+        self._btn_overflow.clicked.connect(self.tray_overflow_requested.emit)
+        self._btn_overflow.right_clicked.connect(lambda _p: self.show_app_drawer_menu())
+        self._tray_lay.addWidget(self._btn_overflow)
+
         self._btn_net = _DockIconButton(28)
         self._btn_net.setToolTip("Network Status")
         self._btn_net.clicked.connect(lambda: self.open_tab_requested.emit(4))
@@ -504,6 +538,9 @@ class DockWindow(QWidget):
         self._btn_start.setFixedSize(start_btn_sz, start_btn_sz)
         self._btn_start.set_visual(
             _draw_start_pixmap(icon_col, start_icon_sz), self._theme.accent, self._theme.is_light
+        )
+        self._btn_overflow.set_visual(
+            _draw_chevron_pixmap(icon_col, 14), self._theme.accent, self._theme.is_light
         )
         self._btn_net.set_visual(
             _draw_wifi_pixmap(self._net_ok, icon_col, 16), self._theme.accent, self._theme.is_light
@@ -741,6 +778,26 @@ class DockWindow(QWidget):
         menu = QMenu(self)
         menu.addAction("Customize Dock...", self.open_customizer_requested.emit)
         menu.addAction("Pin App to Dock...", self.pick_and_pin_app)
+        menu.exec(pos)
+
+    def show_app_drawer_menu(self) -> None:
+        """Quick app manager / hidden-icons drawer anchored to the chevron button."""
+        from pixo.services.taskbar_service import close_app_windows, focus_app_window
+
+        menu = QMenu(self)
+        running = [b.item for b in self._app_btns if b.item.running]
+        if running:
+            hdr = menu.addAction("Running Apps")
+            hdr.setEnabled(False)
+            for item in running:
+                sub = menu.addMenu(item.icon, item.title)
+                sub.addAction("Switch / Focus", lambda it=item: focus_app_window(it))
+                sub.addAction("Close Window(s)", lambda it=item: close_app_windows(it))
+            menu.addSeparator()
+        menu.addAction("Pin App to Dock...", self.pick_and_pin_app)
+        menu.addAction("Task Manager", lambda: launch_target("taskmgr.exe"))
+        menu.addAction("Customize Dock...", self.open_customizer_requested.emit)
+        pos = self._btn_overflow.mapToGlobal(QPoint(0, -8))
         menu.exec(pos)
 
     def contextMenuEvent(self, event) -> None:

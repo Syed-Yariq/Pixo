@@ -2040,6 +2040,7 @@ class NotchWindow(QWidget):
         self._dock.media_play_pause_requested.connect(self._media_svc.play_pause)
         self._dock.volume_step_requested.connect(self._step_master_volume)
         self._dock.volume_mute_requested.connect(self._toggle_spk_mute)
+        self._dock.tray_overflow_requested.connect(self._on_dock_tray_overflow)
 
     def _start_services(self) -> None:
         self._media_svc.start()
@@ -2104,6 +2105,10 @@ class NotchWindow(QWidget):
             self._cap_bright.set_value(int(br))
         self._power_mode = power
         self._refresh_power_buttons()
+
+    def closeEvent(self, event) -> None:
+        self.shutdown()
+        super().closeEvent(event)
 
     def shutdown(self) -> None:
         self._wave_timer.stop()
@@ -3925,6 +3930,10 @@ class NotchWindow(QWidget):
     def _step_master_volume(self, step_dir: int) -> None:
         nxt = max(0, min(100, int(self._stats.volume_pct) + step_dir * 4))
         self._on_media_vol_changed(nxt)
+
+    def _on_dock_tray_overflow(self) -> None:
+        if not self._taskbar_ctrl.open_tray_overflow():
+            self._dock.show_app_drawer_menu()
         self._sync_dock_state()
 
     def _apply_taskbar_autohide(self, on: bool) -> None:

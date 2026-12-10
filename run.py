@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import signal
 import sys
 from pathlib import Path
 
@@ -39,7 +40,25 @@ def main() -> int:
     app.aboutToQuit.connect(tray.cleanup)
     app.aboutToQuit.connect(window.shutdown)
 
-    code = app.exec()
+    def _sig_exit(*_args) -> None:
+        try:
+            window.shutdown()
+        finally:
+            app.quit()
+
+    for sig_name in ("SIGINT", "SIGTERM", "SIGBREAK"):
+        sig = getattr(signal, sig_name, None)
+        if sig is not None:
+            try:
+                signal.signal(sig, _sig_exit)
+            except Exception:
+                pass
+
+    try:
+        code = app.exec()
+    finally:
+        tray.cleanup()
+        window.shutdown()
     if mutex:
         ctypes.windll.kernel32.CloseHandle(mutex)
     return code

@@ -5,6 +5,7 @@ from __future__ import annotations
 import ctypes
 import os
 import subprocess
+import time
 from ctypes import POINTER, Structure, byref, sizeof, wintypes
 from dataclasses import dataclass, field
 from functools import lru_cache
@@ -636,7 +637,14 @@ class WindowsTaskbarController:
     ABM_SETSTATE = 0x0000000A
     ABS_AUTOHIDE = 0x00000001
     SW_HIDE = 0
+    SW_SHOW = 5
     SW_SHOWNA = 8
+    SWP_NOSIZE = 0x0001
+    SWP_NOMOVE = 0x0002
+    SWP_NOZORDER = 0x0004
+    SWP_NOACTIVATE = 0x0010
+    SWP_FRAMECHANGED = 0x0020
+    SWP_SHOWWINDOW = 0x0040
 
     def __init__(self) -> None:
         self._shell32 = ctypes.windll.shell32
@@ -647,6 +655,24 @@ class WindowsTaskbarController:
         self._saved_state: Optional[int] = None
         self._hidden_hwnds: List[int] = []
         self._applied: bool = False
+        self._flag_path = Path.cwd() / ".pixo_data" / "taskbar_hidden.flag"
+
+    def _write_flag(self, orig_state: int) -> None:
+        try:
+            self._flag_path.parent.mkdir(parents=True, exist_ok=True)
+            self._flag_path.write_text(str(orig_state), encoding="utf-8")
+        except Exception:
+            pass
+
+    def _read_and_clear_flag(self) -> Optional[int]:
+        try:
+            if self._flag_path.exists():
+                raw = self._flag_path.read_text(encoding="utf-8").strip()
+                self._flag_path.unlink(missing_ok=True)
+                return int(raw)
+        except Exception:
+            pass
+        return None
 
     def _tray_hwnd(self) -> int:
         return int(self._user32.FindWindowW("Shell_TrayWnd", None) or 0)
@@ -715,7 +741,9 @@ class WindowsTaskbarController:
                 return
             if enable:
                 if self._saved_state is None:
-                    self._saved_state = curr
+                    prev_flag = self._read_and_clear_flag()
+                    self._saved_state = prev_flag if prev_flag is not None else curr
+                self._write_flag(self._saved_state)
                 if not (curr & self.ABS_AUTOHIDE):
                     self._set_state(curr | self.ABS_AUTOHIDE)
                 self._hidden_hwnds = self._all_tray_hwnds()
@@ -727,18 +755,71 @@ class WindowsTaskbarController:
         except Exception:
             pass
 
+    def open_tray_overflow(self) -> bool:
+        """Try opening Windows hidden-icons tray overflow flyout (Win 11 XAML / Win 10)."""
+        try:
+            ov = 0
+            for cls in ("TopLevelWindowForOverflowXamlIsland", "NotifyIconOverflowWindow"):
+                ov = int(self._user32.FindWindowW(cls, None) or 0)
+                if ov:
+                    break
+            if ov and self._user32.IsWindowVisible(ov):
+                self._user32.ShowWindow(ov, self.SW_HIDE)
+                return True
+
+            tray = self._tray_hwnd()
+            if tray and self._applied:
+                # Briefly make Shell_TrayWnd logically visible (0x0 HRGN keeps it 100% invisible) so Win+B works
+                self._user32.ShowWindow(tray, self.SW_SHOWNA)
+
+            VK_LWIN = 0x5B
+            VK_B = 0x42
+            VK_RETURN = 0x0D
+            KEYEVENTF_KEYUP = 0x0002
+            self._user32.keybd_event(VK_LWIN, 0, 0, 0)
+            self._user32.keybd_event(VK_B, 0, 0, 0)
+            self._user32.keybd_event(VK_B, 0, KEYEVENTF_KEYUP, 0)
+            self._user32.keybd_event(VK_LWIN, 0, KEYEVENTF_KEYUP, 0)
+            time.sleep(0.06)
+            self._user32.keybd_event(VK_RETURN, 0, 0, 0)
+            self._user32.keybd_event(VK_RETURN, 0, KEYEVENTF_KEYUP, 0)
+            time.sleep(0.06)
+
+            if tray and self._applied:
+                self._suppress_hwnd(tray)
+
+            for cls in ("TopLevelWindowForOverflowXamlIsland", "NotifyIconOverflowWindow"):
+                ov2 = int(self._user32.FindWindowW(cls, None) or 0)
+                if ov2 and self._user32.IsWindowVisible(ov2):
+                    return True
+        except Exception:
+            pass
+        return False
+
     def restore(self) -> None:
-        if not self._applied:
+        prev_flag = self._read_and_clear_flag()
+        if not self._applied and prev_flag is None:
             return
         try:
             targets = self._hidden_hwnds or self._all_tray_hwnds()
+            flags = (
+                self.SWP_NOMOVE
+                | self.SWP_NOSIZE
+                | self.SWP_NOZORDER
+                | self.SWP_NOACTIVATE
+                | self.SWP_FRAMECHANGED
+                | self.SWP_SHOWWINDOW
+            )
             for thwnd in targets:
                 if self._user32.IsWindow(thwnd):
                     self._user32.SetWindowRgn(thwnd, None, True)
-                    self._user32.ShowWindow(thwnd, self.SW_SHOWNA)
-            if self._saved_state is not None:
-                self._set_state(self._saved_state)
+                    self._user32.ShowWindow(thwnd, self.SW_SHOW)
+                    self._user32.SetWindowPos(thwnd, 0, 0, 0, 0, 0, flags)
+            target_state = self._saved_state if self._saved_state is not None else prev_flag
+            if target_state is not None:
+                self._set_state(target_state)
         except Exception:
             pass
         self._hidden_hwnds = []
+        self._saved_state = None
         self._applied = False
